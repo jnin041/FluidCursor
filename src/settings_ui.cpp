@@ -582,6 +582,7 @@ DemoSpec BuildDemoSpec(const AppConfig& baseCfg, const std::vector<SettingsUI::H
         case TGL_SPARKS:
             spec.cfg.enableTrail = true;
             spec.cfg.sparkParticles = true;
+            spec.cfg.glowStrength = std::max(spec.cfg.glowStrength, 0.35f);
             spec.pattern = DemoPattern::SparkArc;
             spec.badge = fc::i18n::Tr(L"Spark particles");
             break;
@@ -660,8 +661,8 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
                       float& outX, float& outY, bool& outLeftDown) {
     const float cx = w * 0.50f;
     const float cy = h * 0.54f;
-    const float ampX = w * 0.34f;
-    const float ampY = h * 0.24f;
+    const float ampX = w * 0.40f;
+    const float ampY = h * 0.28f;
     outLeftDown = false;
 
     auto easeInOut = [](float u) {
@@ -690,43 +691,53 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
     }
     case DemoPattern::InvertSplit: {
         const float s = std::sin(static_cast<float>(elapsed) * 1.55f);
-        outX = cx + s * (w * 0.30f);
+        outX = cx + s * (w * 0.32f);
         outY = cy + std::sin(static_cast<float>(elapsed) * 0.85f) * (h * 0.14f);
         break;
     }
     case DemoPattern::TrailSweep: {
-        const float a = static_cast<float>(elapsed) * 2.55f;
+        // High-speed continuous figure-8 (~1800 DIP/s peak) so cursor fully melts into the trail ribbon
+        const float a = static_cast<float>(elapsed) * 6.2f;
         outX = cx + std::sin(a) * ampX;
         outY = cy + std::sin(a * 2.0f) * ampY;
         break;
     }
     case DemoPattern::SpeedGradient: {
-        // Variable speed: calm cruise then fast whip
-        const float period = 2.2f;
-        const float ph = static_cast<float>(std::fmod(elapsed, period)) / period;
-        const float warp = ph + 0.16f * std::sin(ph * 6.2831853f * 2.0f);
-        const float a = warp * 6.2831853f;
-        outX = cx + std::sin(a) * (w * 0.38f);
-        outY = cy + std::sin(a * 2.0f) * ampY;
+        // Alternates slow cruise (~450 DIP/s) and blistering whip (~2300 DIP/s) to show speed color shift
+        const float period = 2.0f;
+        const float ph = static_cast<float>(std::fmod(elapsed, period));
+        if (ph < 1.15f) {
+            const float u = ph / 1.15f;
+            outX = w * 0.14f + (w * 0.72f) * u;
+            outY = cy + std::sin(u * 3.14159265f) * (ampY * 0.75f);
+        } else if (ph < 1.52f) {
+            const float u = easeInOut((ph - 1.15f) / 0.37f);
+            outX = w * 0.86f - (w * 0.72f) * u;
+            outY = cy - std::sin(u * 3.14159265f) * (ampY * 1.10f);
+        } else {
+            outX = w * 0.14f;
+            outY = cy;
+        }
         break;
     }
     case DemoPattern::SlashWhip:
     case DemoPattern::MotionBlurDash: {
-        const float period = 1.35f;
+        // Blistering diagonal whips (~2900 DIP/s peak) so space-slash flare & shutter streaks shine vividly
+        const float period = 1.25f;
         const float ph = static_cast<float>(std::fmod(elapsed, period));
-        const float xL = w * 0.14f;
-        const float xR = w * 0.86f;
-        const float yT = h * 0.36f;
-        const float yB = h * 0.72f;
-        if (ph < 0.24f) {
-            const float u = easeInOut(ph / 0.24f);
+        const float xL = w * 0.08f;
+        const float xR = w * 0.92f;
+        const float yT = h * 0.30f;
+        const float yB = h * 0.76f;
+        if (ph < 0.21f) {
+            const float u = easeInOut(ph / 0.21f);
             outX = xL + (xR - xL) * u;
             outY = yB + (yT - yB) * u - std::sin(u * 3.14159265f) * (10.0f * dpiScale);
-        } else if (ph < 0.68f) {
+        } else if (ph < 0.62f) {
             outX = xR;
             outY = yT;
-        } else if (ph < 0.92f) {
-            const float u = easeInOut((ph - 0.68f) / 0.24f);
+        } else if (ph < 0.83f) {
+            const float u = easeInOut((ph - 0.62f) / 0.21f);
             outX = xR + (xL - xR) * u;
             outY = yT + (yB - yT) * u + std::sin(u * 3.14159265f) * (10.0f * dpiScale);
         } else {
@@ -736,25 +747,27 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
         break;
     }
     case DemoPattern::SparkArc: {
-        const float a = static_cast<float>(elapsed) * 3.25f;
-        outX = cx + std::sin(a) * (w * 0.37f);
-        outY = cy + std::sin(a * 2.0f) * (h * 0.25f);
+        // Continuous high-velocity Lissajous loop (~2400 DIP/s, well above 1.9*morphFullSpeed) so sparks shower brightly!
+        const float a = static_cast<float>(elapsed) * 7.8f;
+        outX = cx + std::sin(a) * (w * 0.43f);
+        outY = cy + std::sin(a * 2.0f) * (h * 0.28f);
         break;
     }
     case DemoPattern::MorphCycle: {
-        const float period = 2.20f;
+        // High-speed swipe (~2100 DIP/s -> morph = 1.00 full melt into trail) -> clean pause & reform
+        const float period = 2.10f;
         const float ph = static_cast<float>(std::fmod(elapsed, period));
-        const float xL = w * 0.20f;
-        const float xR = w * 0.80f;
-        if (ph < 0.44f) {
-            const float u = easeInOut(ph / 0.44f);
+        const float xL = w * 0.12f;
+        const float xR = w * 0.88f;
+        if (ph < 0.30f) {
+            const float u = easeInOut(ph / 0.30f);
             outX = xL + (xR - xL) * u;
             outY = cy + std::sin(u * 3.14159265f) * (-ampY * 1.15f);
-        } else if (ph < 1.10f) {
+        } else if (ph < 1.05f) {
             outX = xR;
             outY = cy;
-        } else if (ph < 1.54f) {
-            const float u = easeInOut((ph - 1.10f) / 0.44f);
+        } else if (ph < 1.35f) {
+            const float u = easeInOut((ph - 1.05f) / 0.30f);
             outX = xR + (xL - xR) * u;
             outY = cy + std::sin(u * 3.14159265f) * (ampY * 1.15f);
         } else {
@@ -764,14 +777,18 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
         break;
     }
     case DemoPattern::ShakeLocateDemo: {
-        const float period = 2.50f;
+        // Genuine >=5 reversals with ~160 DIP strokes (~930 DIP > 460 DIP threshold within 0.55s)
+        // so MotionEngine triggers full 2.45x shake enlargement centered cleanly in the stage!
+        const float period = 2.40f;
         const float ph = static_cast<float>(std::fmod(elapsed, period));
-        if (ph < 0.62f) {
-            outX = cx + std::sin(ph * 6.2831853f * 9.5f) * (26.0f * dpiScale);
-            outY = cy + std::cos(ph * 6.2831853f * 4.5f) * (4.0f * dpiScale);
+        const float shakeCy = h * 0.34f;
+        if (ph < 0.72f) {
+            const float ampShake = std::min(w * 0.34f, 82.0f * dpiScale);
+            outX = cx + std::sin(ph * 6.2831853f * 5.0f) * ampShake;
+            outY = shakeCy + std::sin(ph * 6.2831853f * 2.5f) * (5.0f * dpiScale);
         } else {
             outX = cx;
-            outY = cy;
+            outY = shakeCy;
         }
         break;
     }
@@ -794,15 +811,33 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
     }
     case DemoPattern::AmbientLoop:
     default: {
-        const float period = 3.10f;
+        // Showcase BOTH full-speed melt into fluid trail (~2100 DIP/s -> morph = 1.0) AND crisp resting pointer!
+        const float period = 3.00f;
         const float ph = static_cast<float>(std::fmod(elapsed, period));
-        if (ph < 1.85f) {
-            const float u = easeInOut(ph / 1.85f);
-            const float a = u * 6.2831853f;
-            outX = cx + std::sin(a) * ampX;
-            outY = cy + std::sin(a * 2.0f) * ampY;
+        const float xL = w * 0.12f;
+        const float xR = w * 0.88f;
+        if (ph < 0.32f) {
+            // Fast upper curved whip left -> right (full melt into trail!)
+            const float u = easeInOut(ph / 0.32f);
+            outX = xL + (xR - xL) * u;
+            outY = cy - std::sin(u * 3.14159265f) * (ampY * 1.12f);
+        } else if (ph < 1.15f) {
+            // Smooth stop & full bloom back to crisp pointer on the right (shows invert on light side!)
+            outX = xR;
+            outY = cy;
+        } else if (ph < 1.47f) {
+            // Fast lower curved whip right -> left (full melt into trail!)
+            const float u = easeInOut((ph - 1.15f) / 0.32f);
+            outX = xR + (xL - xR) * u;
+            outY = cy + std::sin(u * 3.14159265f) * (ampY * 1.12f);
+        } else if (ph < 2.30f) {
+            // Smooth stop & full bloom back on the left (shows invert on dark side!)
+            outX = xL;
+            outY = cy;
         } else {
-            outX = cx;
+            // Gentle slow glide toward left-start (shows low-speed crisp pointer without trail)
+            const float u = easeInOut((ph - 2.30f) / 0.70f);
+            outX = xL + std::sin(u * 3.14159265f) * (36.0f * dpiScale);
             outY = cy;
         }
         break;
@@ -1306,7 +1341,14 @@ void SettingsUI::DrawLivePreviewStage(
         StepLivePreview(1.0 / 60.0);
     }
 
-    const bool useSplitBackdrop = spec.cfg.realInvertCursor;
+    const bool isGlowOrTrailDemo =
+        (spec.pattern == DemoPattern::TrailSweep ||
+         spec.pattern == DemoPattern::SpeedGradient ||
+         spec.pattern == DemoPattern::SlashWhip ||
+         spec.pattern == DemoPattern::SparkArc ||
+         spec.pattern == DemoPattern::MotionBlurDash ||
+         spec.pattern == DemoPattern::BreathingRest);
+    const bool useSplitBackdrop = spec.cfg.realInvertCursor && !isGlowOrTrailDemo;
     // Build/refresh the synthetic BackdropSnapshot matching our exact stage background pixels
     if (previewBackdropW_ != sw || previewBackdropH_ != sh || previewBackdropSplit_ != useSplitBackdrop || !previewSplitBackdrop_.Valid()) {
         previewBackdropW_ = sw;
