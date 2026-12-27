@@ -259,5 +259,7 @@
   "Apply saved": "Profil laden",
   "Change skin": "Skin wählen",
   "Advanced tuning": "Erweitert",
-  "Speed, transitions, path nodes & auto-hide": "Tempo, Übergänge, Punkte & Ausblenden"
+  "Speed, transitions, path nodes & auto-hide": "Tempo, Übergänge, Punkte & Ausblenden",
+  "Live preview": "Live-Vorschau",
+  "Pointer & trail": "Zeiger & Schweif"
 }

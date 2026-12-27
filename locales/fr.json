@@ -259,5 +259,7 @@
   "Apply saved": "Appliquer",
   "Change skin": "Changer skin",
   "Advanced tuning": "Réglages avancés",
-  "Speed, transitions, path nodes & auto-hide": "Vitesse, transitions, nœuds et masquage"
+  "Speed, transitions, path nodes & auto-hide": "Vitesse, transitions, nœuds et masquage",
+  "Live preview": "Aperçu en direct",
+  "Pointer & trail": "Curseur et traînée"
 }

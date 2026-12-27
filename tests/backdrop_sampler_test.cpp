@@ -1,9 +1,13 @@
 #include "../src/backdrop_sampler.h"
 
+#include <dwmapi.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace {
 
@@ -16,151 +20,175 @@ void Check(bool cond, const char* msg) {
     }
 }
 
-void FillSolid(std::vector<uint8_t>& buf, int size, uint8_t r, uint8_t g, uint8_t b) {
-    buf.resize(static_cast<size_t>(size) * static_cast<size_t>(size) * 4u);
-    for (int y = 0; y < size; ++y) {
-        for (int x = 0; x < size; ++x) {
-            const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4u;
-            buf[off + 0] = b;
-            buf[off + 1] = g;
-            buf[off + 2] = r;
-            buf[off + 3] = 255;
+void PumpFrames(int n) {
+    for (int i = 0; i < n; ++i) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
+        Sleep(16);
+        DwmFlush();
     }
-}
-
-void FillRectColor(std::vector<uint8_t>& buf, int size, int l, int t, int r, int b, uint8_t cr, uint8_t cg, uint8_t cb) {
-    for (int y = std::max(0, t); y < std::min(size, b); ++y) {
-        for (int x = std::max(0, l); x < std::min(size, r); ++x) {
-            const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4u;
-            buf[off + 0] = cb;
-            buf[off + 1] = cg;
-            buf[off + 2] = cr;
-            buf[off + 3] = 255;
-        }
-    }
-}
-
-int ColorDiff(const std::vector<uint8_t>& buf, int size, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-    const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(size) + static_cast<size_t>(x)) * 4u;
-    return std::abs(static_cast<int>(buf[off + 2]) - static_cast<int>(r)) +
-           std::abs(static_cast<int>(buf[off + 1]) - static_cast<int>(g)) +
-           std::abs(static_cast<int>(buf[off + 0]) - static_cast<int>(b));
 }
 
 } // namespace
 
 int main() {
-    using fc::BackdropSampler;
-    using fc::BackdropSnapshot;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    constexpr int kSize = 128;
+    // 1. Create a known 3-stripe background window at (80, 80) 300x200:
+    //    Dark gray (30,32,36) | Blue pill (80,140,255) | Light white (242,244,248)
+    WNDCLASSW bgWc{};
+    bgWc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+        if (m == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(h, &ps);
+            RECT r1{ 0, 0, 100, 200 }, r2{ 100, 0, 180, 200 }, r3{ 180, 0, 300, 200 };
+            HBRUSH b1 = CreateSolidBrush(RGB(30, 32, 36));
+            HBRUSH b2 = CreateSolidBrush(RGB(80, 140, 255));
+            HBRUSH b3 = CreateSolidBrush(RGB(242, 244, 248));
+            FillRect(dc, &r1, b1);
+            FillRect(dc, &r2, b2);
+            FillRect(dc, &r3, b3);
+            DeleteObject(b1); DeleteObject(b2); DeleteObject(b3);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        return DefWindowProcW(h, m, w, l);
+    };
+    bgWc.hInstance = GetModuleHandleW(nullptr);
+    bgWc.lpszClassName = L"FCBackdropTestBg";
+    RegisterClassW(&bgWc);
 
-    // 1. Solid dark gray background with FluidCursor's blue glow inside headMask
-    //    AND an adjacent bright blue UI pill ("v2.4") right next to the mask edge.
-    //    Reconstructed pixels inside headMask must match dark gray (26,27,30), NOT smear blue
-    //    (which when inverted would become a warm peach/orange stain!).
+    HWND bgWin = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"FCBackdropTestBg", L"", WS_POPUP | WS_VISIBLE,
+        80, 80, 300, 200, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    UpdateWindow(bgWin);
+
+    // 2. Place a bright magenta WS_EX_LAYERED | WS_EX_TOPMOST overlay directly ON TOP of bgWin
+    //    WITHOUT setting WDA_EXCLUDEFROMCAPTURE (exact default FluidCursor mode!).
+    WNDCLASSW ovWc{};
+    ovWc.lpfnWndProc = DefWindowProcW;
+    ovWc.hInstance = GetModuleHandleW(nullptr);
+    ovWc.lpszClassName = L"FCBackdropTestOv";
+    RegisterClassW(&ovWc);
+
+    HWND ovWin = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"FCBackdropTestOv", L"", WS_POPUP | WS_VISIBLE,
+        100, 100, 260, 160, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     {
-        std::vector<uint8_t> raw;
-        FillSolid(raw, kSize, 26, 27, 30);
-        // Bright blue UI badge right next to the right edge of the cursor mask
-        FillRectColor(raw, kSize, 88, 44, 124, 70, 95, 145, 255);
-        // Self-captured blue glow/cursor blob inside the cursor mask
-        FillRectColor(raw, kSize, 42, 42, 84, 84, 55, 130, 240);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = 260;
+        bmi.bmiHeader.biHeight = -160;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC sdc = GetDC(nullptr);
+        HDC mdc = CreateCompatibleDC(sdc);
+        HBITMAP dib = CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HGDIOBJ old = SelectObject(mdc, dib);
+        uint8_t* p = static_cast<uint8_t*>(bits);
+        for (int i = 0; i < 260 * 160; ++i) {
+            p[i * 4 + 0] = 210; // B
+            p[i * 4 + 1] = 15;  // G
+            p[i * 4 + 2] = 255; // R (vivid magenta!)
+            p[i * 4 + 3] = 255; // A
+        }
+        POINT dst{ 100, 100 }, src{ 0, 0 };
+        SIZE sz{ 260, 160 };
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(ovWin, sdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+        SelectObject(mdc, old);
+        DeleteObject(dib);
+        DeleteDC(mdc);
+        ReleaseDC(nullptr, sdc);
+    }
+    PumpFrames(6);
 
-        RECT headMask{ 1040, 1040, 1086, 1086 };
-        std::vector<RECT> masks{ headMask };
-        std::vector<uint8_t> out(raw.size(), 0);
-        std::vector<uint8_t> cleanMask;
+    // 3. Run real BackdropSampler with MW_FILTERMODE_EXCLUDE = [ovWin]
+    //    Choose cursorPt (300, 250) so BOTH originX (108) and originY (58) are strictly non-zero!
+    fc::BackdropSampler sampler;
+    sampler.SetExcludedWindows({ ovWin });
+    Check(sampler.EnsureMagInitialized(), "EnsureMagInitialized must succeed");
+    sampler.SetEnabled(true);
+    sampler.UpdateHint(POINT{ 300, 250 }, false, true);
 
-        BackdropSampler::ReconstructMaskedPatch(
-            raw.data(), 1000, 1000, kSize,
-            masks, headMask, nullptr, {},
-            out.data(), cleanMask);
+    std::shared_ptr<const fc::BackdropSnapshot> snap;
+    for (int i = 0; i < 40; ++i) {
+        PumpFrames(1);
+        snap = sampler.GetSnapshot();
+        if (snap && snap->Valid() && snap->originX > 0 && snap->originY > 0) break;
+    }
 
-        int maxDiff = 0;
-        for (int y = 40; y < 86; ++y) {
-            for (int x = 40; x < 86; ++x) {
-                const int d = ColorDiff(out, kSize, x, y, 26, 27, 30);
-                if (d > maxDiff) maxDiff = d;
-                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(kSize) + static_cast<size_t>(x);
-                Check(cleanMask[idx] == 0u, "unverified masked pixel must remain cleanMask == 0");
+    Check(sampler.IsUsingHardwareExclude(), "BackdropSampler must engage DWM Magnification MW_FILTERMODE_EXCLUDE");
+    Check(snap && snap->Valid(), "BackdropSampler must deliver a valid BackdropSnapshot");
+
+    if (snap && snap->Valid()) {
+        auto checkPx = [&](int sx, int sy, int er, int eg, int eb, const char* label) {
+            float r = 0, g = 0, b = 0;
+            snap->SampleRGB(sx, sy, r, g, b);
+            const int ir = static_cast<int>(std::lround(r * 255.0f));
+            const int ig = static_cast<int>(std::lround(g * 255.0f));
+            const int ib = static_cast<int>(std::lround(b * 255.0f));
+            const int diff = std::abs(ir - er) + std::abs(ig - eg) + std::abs(ib - eb);
+            if (diff > 6) {
+                std::fprintf(stderr, "FAIL %s at (%d,%d): got (%d,%d,%d), expected (%d,%d,%d)\n",
+                    label, sx, sy, ir, ig, ib, er, eg, eb);
+                ++g_failures;
+            }
+        };
+        // All 3 sample points + exact 1-pixel stripe boundary (179 vs 180) lie UNDERNEATH the opaque magenta overlay!
+        checkPx(140, 180, 30, 32, 36, "dark gray under opaque magenta overlay");
+        checkPx(179, 180, 30, 32, 36, "exact 1px left of blue boundary");
+        checkPx(180, 180, 80, 140, 255, "exact 1px right of dark boundary");
+        checkPx(220, 180, 80, 140, 255, "blue badge under opaque magenta overlay");
+        checkPx(310, 180, 242, 244, 248, "white panel under opaque magenta overlay");
+
+        // Verify 100% uniform dark gray across 40x40 region (ZERO moire, ZERO badge bleed!)
+        int maxDarkErr = 0;
+        int wx = 0, wy = 0, wr = 0, wg = 0, wb = 0;
+        for (int sy = 150; sy < 190; ++sy) {
+            for (int sx = 120; sx < 160; ++sx) {
+                float r = 0, g = 0, b = 0;
+                snap->SampleRGB(sx, sy, r, g, b);
+                const int ir = static_cast<int>(std::lround(r * 255.0f));
+                const int ig = static_cast<int>(std::lround(g * 255.0f));
+                const int ib = static_cast<int>(std::lround(b * 255.0f));
+                int err = std::abs(ir - 30) + std::abs(ig - 32) + std::abs(ib - 36);
+                if (err > maxDarkErr) { maxDarkErr = err; wx = sx; wy = sy; wr = ir; wg = ig; wb = ib; }
             }
         }
-        Check(maxDiff == 0, "solid dark background with adjacent blue badge must reconstruct pure dark gray without peach/blue stain");
+        if (maxDarkErr > 4) {
+            std::fprintf(stderr, "Worst dark pixel at (%d,%d): got (%d,%d,%d) err=%d\n", wx, wy, wr, wg, wb, maxDarkErr);
+        }
+        Check(maxDarkErr <= 4, "40x40 solid dark region under overlay must have ZERO moire and ZERO color bleed");
     }
 
-    // 2. High-speed trail tiles present in overlayMasks must NEVER be marked cleanMask == 1,
-    //    and once cursor settles over a previously clean pixel, verified clean history is preserved.
-    {
-        BackdropSnapshot prev{};
-        prev.originX = 1000;
-        prev.originY = 1000;
-        prev.width = kSize;
-        prev.height = kSize;
-        FillSolid(prev.bgra, kSize, 28, 28, 31);
-        // Put a real UI icon stripe on the clean background at x=60..64
-        FillRectColor(prev.bgra, kSize, 60, 48, 64, 76, 200, 200, 205);
-        std::vector<uint8_t> prevClean(static_cast<size_t>(kSize) * static_cast<size_t>(kSize), 1u);
-
-        // Next frame: cursor + high-speed blue trail cover x=10..86
-        std::vector<uint8_t> raw = prev.bgra;
-        FillRectColor(raw, kSize, 12, 50, 45, 76, 40, 120, 255); // trail
-        FillRectColor(raw, kSize, 45, 44, 84, 84, 50, 130, 255); // cursor + glow
-
-        RECT trailTile{ 1010, 1048, 1048, 1078 };
-        RECT headMask{ 1044, 1042, 1086, 1086 };
-        std::vector<RECT> masks{ trailTile, headMask };
-        std::vector<uint8_t> out(raw.size(), 0);
-        std::vector<uint8_t> cleanMask;
-
-        BackdropSampler::ReconstructMaskedPatch(
-            raw.data(), 1000, 1000, kSize,
-            masks, headMask, &prev, prevClean,
-            out.data(), cleanMask);
-
-        // The real UI stripe under the cursor must be preserved from prevClean, NOT replaced by blue glow
-        Check(ColorDiff(out, kSize, 62, 60, 200, 200, 205) == 0,
-              "verified clean background detail under cursor must be preserved");
-        // Trail area must also be restored to clean dark gray, zero blue leak
-        Check(ColorDiff(out, kSize, 24, 62, 28, 28, 31) == 0,
-              "high-speed trail tile must be reconstructed cleanly without self-capture");
+    // 4. Verify disabling -> re-enabling works cleanly on the same STA Magnification thread
+    sampler.SetEnabled(false);
+    Sleep(30);
+    Check(!sampler.GetSnapshot(), "Disabling BackdropSampler must clear latest snapshot");
+    sampler.SetEnabled(true);
+    sampler.UpdateHint(POINT{ 220, 180 }, false, true);
+    snap.reset();
+    for (int i = 0; i < 40; ++i) {
+        PumpFrames(1);
+        snap = sampler.GetSnapshot();
+        if (snap && snap->Valid()) break;
     }
+    Check(snap && snap->Valid() && sampler.IsUsingHardwareExclude(), "Re-enabling BackdropSampler must resume DWM excluded capture");
 
-    // 3. Abrupt scene shift (e.g. switching from dark app to light page underneath stationary cursor)
-    //    must invalidate stale prevClean cache and immediately adopt the new light background.
-    {
-        BackdropSnapshot prev{};
-        prev.originX = 1000;
-        prev.originY = 1000;
-        prev.width = kSize;
-        prev.height = kSize;
-        FillSolid(prev.bgra, kSize, 24, 24, 28);
-        std::vector<uint8_t> prevClean(static_cast<size_t>(kSize) * static_cast<size_t>(kSize), 1u);
-
-        std::vector<uint8_t> raw;
-        FillSolid(raw, kSize, 242, 244, 248);
-        // Dark overlay rendered over the light page
-        FillRectColor(raw, kSize, 46, 46, 82, 82, 30, 35, 45);
-
-        RECT headMask{ 1044, 1044, 1084, 1084 };
-        std::vector<RECT> masks{ headMask };
-        std::vector<uint8_t> out(raw.size(), 0);
-        std::vector<uint8_t> cleanMask;
-
-        BackdropSampler::ReconstructMaskedPatch(
-            raw.data(), 1000, 1000, kSize,
-            masks, headMask, &prev, prevClean,
-            out.data(), cleanMask);
-
-        Check(ColorDiff(out, kSize, 64, 64, 242, 244, 248) == 0,
-              "scene switch under stationary cursor must invalidate dark cache and pick new light background");
-        Check(cleanMask[static_cast<size_t>(64) * kSize + 64] == 0u,
-              "reconstructed fallback after scene switch must stay cleanMask == 0 until uncovered");
-    }
+    sampler.Shutdown();
+    DestroyWindow(ovWin);
+    DestroyWindow(bgWin);
 
     if (g_failures == 0) {
-        std::printf("backdrop_sampler_test: ALL PASSED\n");
+        std::printf("backdrop_sampler_test: ALL PASSED (DWM MW_FILTERMODE_EXCLUDE live-verified)\n");
         return 0;
     }
     std::fprintf(stderr, "backdrop_sampler_test: %d FAILURES\n", g_failures);

@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,10 @@ public:
         const std::vector<std::string>& disabledProcesses = {},
         bool preferHardwareCursor = false);
 
+    // Inject shared Magnification initializer owned by BackdropSampler's STA thread so
+    // WC_MAGNIFIER capture and MagShowSystemCursor share one clean process-wide session.
+    void SetMagInitProvider(std::function<bool()> fn) { magInitProvider_ = std::move(fn); }
+
     bool AreSystemCursorsHidden() const { return slotMode_ == HardwareSlotMode::Transparent; }
 
 private:
@@ -153,6 +158,8 @@ private:
     bool selfElevated_ = false;
     bool selfUIAccess_ = false;
     bool magInitialized_ = false;
+    bool magOwnedLocally_ = false;
+    std::function<bool()> magInitProvider_;
     ULONGLONG retryMagAfter_ = 0;
     HCURSOR grabCursor_ = nullptr;
     CursorShape cachedGrab_ = CursorShape::Count;

@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "custom_skin.h"
+#include "motion_engine.h"
 #include "sdf_rasterizer.h"
 
 #include <Windows.h>
@@ -14,6 +15,7 @@
 
 namespace Gdiplus {
 class Bitmap;
+class Graphics;
 }
 
 namespace fc {
@@ -57,7 +59,6 @@ public:
         None,
         NavTab,
         MasterToggle,
-        PresetTile,
         CursorTile,
         TrailTile,
         ColorSwatch,
@@ -73,7 +74,6 @@ public:
         HitKind kind = HitKind::None;
         int id = 0;
         RECT rect{};
-        std::wstring tooltip;
     };
     struct LanguageOption {
         std::string id;
@@ -88,11 +88,16 @@ private:
     void ApplyWindowTheme();
     void EnsurePreviewBitmaps();
     void RebuildLayout();
-    void Paint(HDC hdc);
+    void Paint(HDC hdc, const RECT* dirtyRect = nullptr);
     // Optional measurement observer used by the off-screen layout regression test.
     struct TextBounds { float x, y, width, height; };
     using TextAudit = std::function<void(std::wstring_view, TextBounds, bool)>;
     void PaintCanvas(HDC hdc, int width, int height, const TextAudit& audit = {});
+    void DrawLivePreviewStage(Gdiplus::Graphics& g, const RECT& stageRect, const TextAudit& audit,
+                              const std::function<void(const wchar_t*, float, float, float, float, bool)>& drawBadge);
+    void StepLivePreview(double dtSec);
+    void SyncPreviewTimer();
+    RECT LivePreviewStageRect() const;
     friend struct SettingsLayoutTest;
     void HandleClick(const HitItem& item);
     void UpdateSliderFromX(int sliderId, int mouseX, bool saveToDisk);
@@ -109,15 +114,14 @@ private:
     void CloseLanguagePopup();
     void SelectLanguageOption(size_t optionIndex);
     void MoveLanguagePopupFocus(int delta);
-    void SetTooltipText(const std::wstring& text, const RECT& area);
     void RequestRepaint();
+    void RequestPreviewRepaint();
 
     int S(int dip) const;
     float Sf(float dip) const;
 
     HINSTANCE hInstance_ = nullptr;
     HWND hwnd_ = nullptr;
-    HWND tooltipHwnd_ = nullptr;
     UINT dpi_ = 96;
     ULONG_PTR gdiplusToken_ = 0;
 
@@ -134,8 +138,21 @@ private:
     int capturingHotkeyId_ = -1; // -1 = none, 0 = toggleHotkey, 1 = settingsHotkey
     bool hotkeyConflict_[2]{ false, false };
     bool trackingMouse_ = false;
-    POINT tooltipAnchor_{};
-    std::wstring lastTooltipText_;
+    bool previewTimerRunning_ = false;
+
+    // Live 60 FPS animated effect preview engine
+    MotionEngine previewMotion_;
+    MotionSnapshot previewSnap_;
+    double previewClockSec_ = 1.35;
+    double previewDemoElapsed_ = 1.35;
+    double previewLastTickSec_ = 0.0;
+    int previewLastDemoKey_ = -1;
+    bool previewPrevDown_ = false;
+    std::unique_ptr<Gdiplus::Bitmap> livePreviewBmp_;
+    BackdropSnapshot previewSplitBackdrop_;
+    int previewBackdropW_ = 0;
+    int previewBackdropH_ = 0;
+    bool previewBackdropSplit_ = false;
 
     SettingsCallbacks callbacks_{};
     AppConfig currentCfg_{};

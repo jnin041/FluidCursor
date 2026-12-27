@@ -1,9 +1,10 @@
 #pragma once
 
 #include <Windows.h>
+#include <magnification.h>
+#include <objbase.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -44,19 +45,19 @@ struct BackdropSnapshot {
     }
 };
 
-// Lightweight asynchronous desktop patch sampler for subpixel anti-aliased real-time cursor inversion.
-// - Allocates ZERO threads and ZERO memory while realInvertCursor is disabled.
-// - Captures a 512x512 (~1 MiB) screen-space patch (~6 ms off-thread BitBlt, 0 ms render-thread stall).
-// - When WDA_EXCLUDEFROMCAPTURE is active, DWM natively excludes our overlay from BitBlt(SRCCOPY).
-// - When WDA_NONE is active (default for NVIDIA Instant Replay compatibility, OBS, or Apollo):
-//   tracks a sliding ~140 ms history of ALL actually submitted overlay tiles (cursor, glow, shadow,
-//   and high-speed trail) so BitBlt NEVER captures FluidCursor's own blue/cyan glow or trail as
-//   "clean" desktop background, and uses robust ring-median fallback on uniform backgrounds so
-//   nearby colored UI badges never smear tint artifacts into the inverted cursor.
+// Zero-self-capture asynchronous desktop backdrop sampler for subpixel anti-aliased real-time
+// cursor inversion:
+// - Uses Windows DWM Magnification API with MW_FILTERMODE_EXCLUDE on an unshown (IsWindowVisible=FALSE)
+//   offscreen WC_MAGNIFIER window to read the true DWM-composited desktop strictly EXCLUDING all
+//   FluidCursor overlay HWNDs — WITHOUT ever calling SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)!
+// - Zero self-capture of cursor/glow/trail, zero heuristic masking or inpainting, zero moire,
+//   zero stale cached patterns, and 100% compatible with NVIDIA Instant Replay, RTX HDR, and
+//   Windows Transparency Effects OFF.
+// - Also owns the process's single STA MagInitialize() thread so CursorGuard::MagShowSystemCursor
+//   coexists cleanly with zero thread-affinity conflicts.
 class BackdropSampler {
 public:
-    static constexpr int kPatchSize = 512;
-    static constexpr ULONGLONG kMaskHistoryMs = 140;
+    static constexpr int kPatchSize = 384;
 
     BackdropSampler() = default;
     ~BackdropSampler() { Shutdown(); }
@@ -64,295 +65,58 @@ public:
     BackdropSampler(const BackdropSampler&) = delete;
     BackdropSampler& operator=(const BackdropSampler&) = delete;
 
-    // Pure deterministic reconstruction helper (exposed for direct unit testing).
-    // Given a raw captured BGRX patch `dibBits` (patchSize x patchSize) that may include FluidCursor's
-    // own overlay inside `overlayMasks` / `headMask`, reconstructs clean desktop pixels into `outBgra`
-    // and updates `outCleanMask` (1 = verified unoccluded desktop pixel, 0 = reconstructed fallback).
-    static void ReconstructMaskedPatch(
-        const uint8_t* dibBits,
-        int originX,
-        int originY,
-        int patchSize,
-        const std::vector<RECT>& overlayMasks,
-        const RECT& headMask,
-        const BackdropSnapshot* prevSnap,
-        const std::vector<uint8_t>& prevCleanMask,
-        uint8_t* outBgra,
-        std::vector<uint8_t>& outCleanMask) {
-
-        const size_t pixelCount = static_cast<size_t>(patchSize) * static_cast<size_t>(patchSize);
-        const size_t byteCount = pixelCount * 4u;
-        std::memcpy(outBgra, dibBits, byteCount);
-        outCleanMask.assign(pixelCount, 1u);
-
-        std::vector<uint8_t> masked(pixelCount, 0u);
-        RECT unionLocal{ patchSize, patchSize, 0, 0 };
-        bool anyMasked = false;
-
-        auto markRect = [&](const RECT& r) {
-            if (RectEmpty(r)) return;
-            const int l = std::clamp(static_cast<int>(r.left) - originX, 0, patchSize);
-            const int t = std::clamp(static_cast<int>(r.top) - originY, 0, patchSize);
-            const int ri = std::clamp(static_cast<int>(r.right) - originX, 0, patchSize);
-            const int b = std::clamp(static_cast<int>(r.bottom) - originY, 0, patchSize);
-            if (ri <= l || b <= t) return;
-            anyMasked = true;
-            unionLocal.left = std::min(unionLocal.left, static_cast<LONG>(l));
-            unionLocal.top = std::min(unionLocal.top, static_cast<LONG>(t));
-            unionLocal.right = std::max(unionLocal.right, static_cast<LONG>(ri));
-            unionLocal.bottom = std::max(unionLocal.bottom, static_cast<LONG>(b));
-            const size_t span = static_cast<size_t>(ri - l);
-            for (int y = t; y < b; ++y) {
-                std::memset(masked.data() + static_cast<size_t>(y) * static_cast<size_t>(patchSize) + l, 1, span);
-            }
-        };
-
-        for (const RECT& r : overlayMasks) {
-            markRect(r);
-        }
-        markRect(headMask);
-
-        if (!anyMasked) return;
-
-        // Choose ring reference box: tight headMask if inside patch, otherwise unionLocal.
-        RECT ringBox = unionLocal;
-        if (!RectEmpty(headMask)) {
-            const int hl = std::clamp(static_cast<int>(headMask.left) - originX, 0, patchSize);
-            const int ht = std::clamp(static_cast<int>(headMask.top) - originY, 0, patchSize);
-            const int hr = std::clamp(static_cast<int>(headMask.right) - originX, 0, patchSize);
-            const int hb = std::clamp(static_cast<int>(headMask.bottom) - originY, 0, patchSize);
-            if (hr > hl && hb > ht) {
-                ringBox = { hl, ht, hr, hb };
-            }
-        }
-
-        // Sample clean UNMASKED pixels in a 2..5 px ring outside ringBox to:
-        //  1) Detect abrupt scene switches / scrolling underneath a stationary cursor (borderShifted).
-        //  2) Compute a robust channel-wise median color & uniformity ratio so uniform solid
-        //     backgrounds ignore isolated nearby colored UI pills/letters instead of smearing them!
-        const bool hasPrev = (prevSnap && prevSnap->Valid() &&
-                              prevCleanMask.size() == static_cast<size_t>(prevSnap->width) * static_cast<size_t>(prevSnap->height));
-        int borderTested = 0;
-        int borderChanged = 0;
-        std::vector<uint8_t> ringR;
-        std::vector<uint8_t> ringG;
-        std::vector<uint8_t> ringB;
-        ringR.reserve(128);
-        ringG.reserve(128);
-        ringB.reserve(128);
-
-        auto probeRingPx = [&](int lx, int ly) {
-            if (lx < 0 || lx >= patchSize || ly < 0 || ly >= patchSize) return;
-            const size_t idx = static_cast<size_t>(ly) * static_cast<size_t>(patchSize) + static_cast<size_t>(lx);
-            if (masked[idx]) return;
-            const size_t cOff = idx * 4u;
-            const uint8_t b = dibBits[cOff + 0];
-            const uint8_t g = dibBits[cOff + 1];
-            const uint8_t r = dibBits[cOff + 2];
-            ringB.push_back(b);
-            ringG.push_back(g);
-            ringR.push_back(r);
-
-            if (hasPrev) {
-                const int sx = originX + lx;
-                const int sy = originY + ly;
-                const int plx = sx - prevSnap->originX;
-                const int ply = sy - prevSnap->originY;
-                if (plx >= 0 && plx < prevSnap->width && ply >= 0 && ply < prevSnap->height) {
-                    const size_t pIdx = static_cast<size_t>(ply) * static_cast<size_t>(prevSnap->width) + static_cast<size_t>(plx);
-                    if (prevCleanMask[pIdx]) {
-                        const size_t pOff = pIdx * 4u;
-                        const int dB = std::abs(static_cast<int>(b) - static_cast<int>(prevSnap->bgra[pOff + 0]));
-                        const int dG = std::abs(static_cast<int>(g) - static_cast<int>(prevSnap->bgra[pOff + 1]));
-                        const int dR = std::abs(static_cast<int>(r) - static_cast<int>(prevSnap->bgra[pOff + 2]));
-                        ++borderTested;
-                        if (dB + dG + dR > 36) ++borderChanged;
-                    }
-                }
-            }
-        };
-
-        const int stepX = std::max(2, static_cast<int>((ringBox.right - ringBox.left) / 24));
-        const int stepY = std::max(2, static_cast<int>((ringBox.bottom - ringBox.top) / 24));
-        for (int off : { 2, 5 }) {
-            for (int lx = ringBox.left - off; lx <= ringBox.right + off; lx += stepX) {
-                probeRingPx(lx, ringBox.top - off);
-                probeRingPx(lx, ringBox.bottom + off);
-            }
-            for (int ly = ringBox.top; ly <= ringBox.bottom; ly += stepY) {
-                probeRingPx(ringBox.left - off, ly);
-                probeRingPx(ringBox.right + off, ly);
-            }
-        }
-
-        const bool borderShifted = (borderTested >= 10 && borderChanged * 100 >= borderTested * 35);
-
-        uint8_t medR = 0, medG = 0, medB = 0;
-        float ringUniformRatio = 0.0f;
-        const size_t ringCount = ringR.size();
-        if (ringCount >= 4) {
-            std::vector<uint8_t> sr = ringR;
-            std::vector<uint8_t> sg = ringG;
-            std::vector<uint8_t> sb = ringB;
-            const size_t mid = ringCount / 2;
-            std::nth_element(sr.begin(), sr.begin() + static_cast<ptrdiff_t>(mid), sr.end());
-            std::nth_element(sg.begin(), sg.begin() + static_cast<ptrdiff_t>(mid), sg.end());
-            std::nth_element(sb.begin(), sb.begin() + static_cast<ptrdiff_t>(mid), sb.end());
-            medR = sr[mid];
-            medG = sg[mid];
-            medB = sb[mid];
-            int inliers = 0;
-            for (size_t i = 0; i < ringCount; ++i) {
-                const int d = std::abs(static_cast<int>(ringR[i]) - static_cast<int>(medR)) +
-                              std::abs(static_cast<int>(ringG[i]) - static_cast<int>(medG)) +
-                              std::abs(static_cast<int>(ringB[i]) - static_cast<int>(medB));
-                if (d <= 22) ++inliers;
-            }
-            ringUniformRatio = static_cast<float>(inliers) / static_cast<float>(ringCount);
-        }
-        const bool ringMostlyUniform = (ringCount >= 8 && ringUniformRatio >= 0.65f);
-
-        auto sampleUnmaskedEdgeMedian = [&](int lx, int ly, uint8_t& outR, uint8_t& outG, uint8_t& outB) {
-            // Find nearest unmasked pixel outward in the 4 cardinal directions, collecting up to 4 samples
-            std::array<uint8_t, 5> sr{};
-            std::array<uint8_t, 5> sg{};
-            std::array<uint8_t, 5> sb{};
-            int cnt = 0;
-
-            auto scanDir = [&](int dx, int dy) {
-                // Jump straight to the outer edge of unionLocal along this ray, then step up to 10 px
-                int x = lx;
-                int y = ly;
-                if (dx < 0) x = std::max(0, static_cast<int>(unionLocal.left) - 1);
-                else if (dx > 0) x = std::min(patchSize - 1, static_cast<int>(unionLocal.right));
-                else if (dy < 0) y = std::max(0, static_cast<int>(unionLocal.top) - 1);
-                else if (dy > 0) y = std::min(patchSize - 1, static_cast<int>(unionLocal.bottom));
-
-                for (int s = 0; s < 10; ++s) {
-                    if (x < 0 || x >= patchSize || y < 0 || y >= patchSize) break;
-                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(patchSize) + static_cast<size_t>(x);
-                    if (!masked[idx]) {
-                        const size_t off = idx * 4u;
-                        sb[static_cast<size_t>(cnt)] = dibBits[off + 0];
-                        sg[static_cast<size_t>(cnt)] = dibBits[off + 1];
-                        sr[static_cast<size_t>(cnt)] = dibBits[off + 2];
-                        ++cnt;
-                        return;
-                    }
-                    x += dx;
-                    y += dy;
-                }
-            };
-
-            const int dL = lx - unionLocal.left;
-            const int dR = (unionLocal.right - 1) - lx;
-            const int dT = ly - unionLocal.top;
-            const int dB = (unionLocal.bottom - 1) - ly;
-            if (std::min(dL, dR) <= std::min(dT, dB)) {
-                scanDir(dL <= dR ? -1 : 1, 0);
-                scanDir(0, dT <= dB ? -1 : 1);
-                scanDir(0, dT <= dB ? 1 : -1);
-            } else {
-                scanDir(0, dT <= dB ? -1 : 1);
-                scanDir(dL <= dR ? -1 : 1, 0);
-                scanDir(dL <= dR ? 1 : -1, 0);
-            }
-
-            if (cnt > 0) {
-                std::sort(sr.begin(), sr.begin() + cnt);
-                std::sort(sg.begin(), sg.begin() + cnt);
-                std::sort(sb.begin(), sb.begin() + cnt);
-                const int m = cnt / 2;
-                outR = sr[static_cast<size_t>(m)];
-                outG = sg[static_cast<size_t>(m)];
-                outB = sb[static_cast<size_t>(m)];
-            } else if (ringCount > 0) {
-                outR = medR;
-                outG = medG;
-                outB = medB;
-            } else {
-                const size_t off = (static_cast<size_t>(ly) * static_cast<size_t>(patchSize) + static_cast<size_t>(lx)) * 4u;
-                outB = dibBits[off + 0];
-                outG = dibBits[off + 1];
-                outR = dibBits[off + 2];
-            }
-        };
-
-        for (int ly = unionLocal.top; ly < unionLocal.bottom; ++ly) {
-            const int sy = originY + ly;
-            const size_t rowBase = static_cast<size_t>(ly) * static_cast<size_t>(patchSize);
-            for (int lx = unionLocal.left; lx < unionLocal.right; ++lx) {
-                const size_t dstPx = rowBase + static_cast<size_t>(lx);
-                if (!masked[dstPx]) continue;
-
-                const size_t dstOff = dstPx * 4u;
-                bool copiedClean = false;
-                if (!borderShifted && hasPrev) {
-                    const int sx = originX + lx;
-                    const int plx = sx - prevSnap->originX;
-                    const int ply = sy - prevSnap->originY;
-                    if (plx >= 0 && plx < prevSnap->width && ply >= 0 && ply < prevSnap->height) {
-                        const size_t pIdx = static_cast<size_t>(ply) * static_cast<size_t>(prevSnap->width) + static_cast<size_t>(plx);
-                        if (prevCleanMask[pIdx]) {
-                            const size_t pOff = pIdx * 4u;
-                            outBgra[dstOff + 0] = prevSnap->bgra[pOff + 0];
-                            outBgra[dstOff + 1] = prevSnap->bgra[pOff + 1];
-                            outBgra[dstOff + 2] = prevSnap->bgra[pOff + 2];
-                            outBgra[dstOff + 3] = 255;
-                            outCleanMask[dstPx] = 1u;
-                            copiedClean = true;
-                        }
-                    }
-                }
-                if (!copiedClean) {
-                    uint8_t fr = medR, fg = medG, fb = medB;
-                    if (!ringMostlyUniform) {
-                        sampleUnmaskedEdgeMedian(lx, ly, fr, fg, fb);
-                    }
-                    outBgra[dstOff + 0] = fb;
-                    outBgra[dstOff + 1] = fg;
-                    outBgra[dstOff + 2] = fr;
-                    outBgra[dstOff + 3] = 255;
-                    outCleanMask[dstPx] = 0u;
-                }
-            }
-        }
-    }
-
     void SetChangeCallback(std::function<void()> cb) {
         std::lock_guard<std::mutex> lk(mu_);
         onChanged_ = std::move(cb);
     }
 
-    void SetEnabled(bool enabled) {
-        if (enabled == enabled_) return;
-        enabled_ = enabled;
-        if (enabled) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                stop_ = false;
-                needImmediate_ = true;
-                displayReset_ = true;
-                maskHistory_.clear();
-                curHeadMask_ = {};
-            }
-            worker_ = std::thread([this]() { WorkerLoop(); });
-        } else {
-            Shutdown();
+    void SetExcludedWindows(const std::vector<HWND>& hwnds) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (excludedHwnds_ != hwnds) {
+            excludedHwnds_ = hwnds;
+            ++excludeGen_;
+            needImmediate_ = true;
         }
     }
 
+    // Ensures the dedicated STA Magnification thread is running and MagInitialize() has completed.
+    // Safe for CursorGuard to call from the render thread before MagShowSystemCursor(FALSE/TRUE).
+    bool EnsureMagInitialized() {
+        EnsureThreadStarted();
+        std::unique_lock<std::mutex> lk(mu_);
+        initCv_.wait(lk, [this]() { return magInitDone_ || stop_; });
+        return magInitOk_;
+    }
+
+    void SetEnabled(bool enabled) {
+        if (enabled) {
+            EnsureThreadStarted();
+        }
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (enabled_ != enabled) {
+                enabled_ = enabled;
+                if (enabled_) {
+                    needImmediate_ = true;
+                }
+                notify = true;
+            }
+        }
+        if (!enabled) {
+            std::lock_guard<std::mutex> slk(snapMu_);
+            latestSnap_.reset();
+        }
+        if (notify) cv_.notify_one();
+    }
+
     void SetPaused(bool paused) {
-        if (!enabled_) return;
         bool notify = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (paused_ != paused) {
                 paused_ = paused;
-                if (paused_) {
-                    maskHistory_.clear();
-                    curHeadMask_ = {};
-                } else {
+                if (!paused_ && enabled_) {
                     needImmediate_ = true;
                 }
                 notify = true;
@@ -362,57 +126,26 @@ public:
     }
 
     void NotifyDisplayChanged() {
-        if (!enabled_) return;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            displayReset_ = true;
-            needImmediate_ = true;
-            maskHistory_.clear();
-        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!threadStarted_) return;
+        displayReset_ = true;
+        needImmediate_ = true;
         cv_.notify_one();
     }
 
-    void RecordSubmittedMasks(const std::vector<RECT>& submittedTiles) {
-        if (!enabled_ || submittedTiles.empty()) return;
-        const ULONGLONG nowMs = GetTickCount64();
-        std::lock_guard<std::mutex> lk(mu_);
-        PruneMasksLocked(nowMs);
-        for (const RECT& raw : submittedTiles) {
-            if (RectEmpty(raw)) continue;
-            RECT expanded{ raw.left - 4, raw.top - 4, raw.right + 4, raw.bottom + 4 };
-            AppendMaskLocked(expanded, nowMs);
-        }
-    }
-
-    void UpdateHint(POINT cursorPt, bool excludedFromCapture, const RECT& cursorMaskRect, bool isMoving,
-                    const std::vector<RECT>* extraOverlayMasks = nullptr) {
-        if (!enabled_) return;
-        const ULONGLONG nowMs = GetTickCount64();
+    void UpdateHint(POINT cursorPt, bool excludedFromCapture, bool isMoving) {
         bool wake = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (!enabled_) return;
             const bool movedFar =
-                (std::abs(cursorPt.x - lastCapturedCenter_.x) > 28) ||
-                (std::abs(cursorPt.y - lastCapturedCenter_.y) > 28);
+                (std::abs(cursorPt.x - lastCapturedCenter_.x) > 20) ||
+                (std::abs(cursorPt.y - lastCapturedCenter_.y) > 20);
             const bool posChanged = (cursorPt.x != targetPt_.x || cursorPt.y != targetPt_.y);
             targetPt_ = cursorPt;
             excludedFromCapture_ = excludedFromCapture;
-            curHeadMask_ = cursorMaskRect;
-
-            PruneMasksLocked(nowMs);
-            if (!RectEmpty(cursorMaskRect)) {
-                AppendMaskLocked(cursorMaskRect, nowMs);
-            }
-            if (extraOverlayMasks) {
-                for (const RECT& raw : *extraOverlayMasks) {
-                    if (RectEmpty(raw)) continue;
-                    RECT expanded{ raw.left - 4, raw.top - 4, raw.right + 4, raw.bottom + 4 };
-                    AppendMaskLocked(expanded, nowMs);
-                }
-            }
-
             if (isMoving || posChanged) {
-                lastMotionMs_ = nowMs;
+                lastMotionMs_ = GetTickCount64();
             }
             if (movedFar) {
                 needImmediate_ = true;
@@ -427,19 +160,30 @@ public:
         return latestSnap_;
     }
 
+    bool IsUsingHardwareExclude() const noexcept {
+        return usingMagExclude_.load(std::memory_order_acquire);
+    }
+
     void Shutdown() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            maskHistory_.clear();
-            curHeadMask_ = {};
+            enabled_ = false;
+            paused_ = false;
         }
         cv_.notify_all();
+        initCv_.notify_all();
         if (worker_.joinable()) {
             worker_.join();
         }
-        enabled_ = false;
-        paused_ = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            threadStarted_ = false;
+            stop_ = false;
+            magInitDone_ = false;
+            magInitOk_ = false;
+        }
+        usingMagExclude_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(snapMu_);
             latestSnap_.reset();
@@ -447,66 +191,290 @@ public:
     }
 
 private:
-    struct TimedMask {
-        RECT rect{};
-        ULONGLONG timeMs = 0;
+    struct MagApi {
+        HMODULE dll = nullptr;
+        using InitFn = BOOL(WINAPI*)();
+        using UninitFn = BOOL(WINAPI*)();
+        using SetSrcFn = BOOL(WINAPI*)(HWND, RECT);
+        using SetFilterFn = BOOL(WINAPI*)(HWND, DWORD, int, HWND*);
+        using SetCbFn = BOOL(WINAPI*)(HWND, MagImageScalingCallback);
+        using SetXformFn = BOOL(WINAPI*)(HWND, PMAGTRANSFORM);
+
+        InitFn init = nullptr;
+        UninitFn uninit = nullptr;
+        SetSrcFn setSource = nullptr;
+        SetFilterFn setFilter = nullptr;
+        SetCbFn setCallback = nullptr;
+        SetXformFn setTransform = nullptr;
+
+        bool Load() {
+            if (dll) return true;
+            dll = LoadLibraryW(L"Magnification.dll");
+            if (!dll) return false;
+            init = reinterpret_cast<InitFn>(GetProcAddress(dll, "MagInitialize"));
+            uninit = reinterpret_cast<UninitFn>(GetProcAddress(dll, "MagUninitialize"));
+            setSource = reinterpret_cast<SetSrcFn>(GetProcAddress(dll, "MagSetWindowSource"));
+            setFilter = reinterpret_cast<SetFilterFn>(GetProcAddress(dll, "MagSetWindowFilterList"));
+            setCallback = reinterpret_cast<SetCbFn>(GetProcAddress(dll, "MagSetImageScalingCallback"));
+            setTransform = reinterpret_cast<SetXformFn>(GetProcAddress(dll, "MagSetWindowTransform"));
+            return init && uninit && setSource && setFilter && setCallback;
+        }
+
+        void Unload() {
+            if (dll) {
+                FreeLibrary(dll);
+                dll = nullptr;
+            }
+            init = nullptr;
+            uninit = nullptr;
+            setSource = nullptr;
+            setFilter = nullptr;
+            setCallback = nullptr;
+            setTransform = nullptr;
+        }
     };
 
-    static bool RectEmpty(const RECT& r) noexcept {
-        return r.right <= r.left || r.bottom <= r.top;
+    struct CaptureBuffer {
+        int reqOriginX = 0;
+        int reqOriginY = 0;
+        int originX = 0;
+        int originY = 0;
+        int width = 0;
+        int height = 0;
+        bool received = false;
+        std::vector<uint8_t> bgra;
+    };
+
+    static CaptureBuffer*& TlsCaptureTarget() {
+        static thread_local CaptureBuffer* target = nullptr;
+        return target;
     }
 
-    static bool RectNearOrOverlap(const RECT& a, const RECT& b, LONG margin) noexcept {
-        return a.left <= b.right + margin && a.right + margin >= b.left &&
-               a.top <= b.bottom + margin && a.bottom + margin >= b.top;
-    }
+    static BOOL CALLBACK StaticMagCallback(
+        HWND /*hwnd*/,
+        void* srcdata,
+        MAGIMAGEHEADER srcheader,
+        void* /*destdata*/,
+        MAGIMAGEHEADER /*destheader*/,
+        RECT /*unclipped*/,
+        RECT clipped,
+        HRGN /*dirty*/) {
 
-    static RECT UnionRectSafe(const RECT& a, const RECT& b) noexcept {
-        if (RectEmpty(a)) return b;
-        if (RectEmpty(b)) return a;
-        return {
-            std::min(a.left, b.left),
-            std::min(a.top, b.top),
-            std::max(a.right, b.right),
-            std::max(a.bottom, b.bottom)
-        };
-    }
+        CaptureBuffer* cap = TlsCaptureTarget();
+        if (!cap || !srcdata || srcheader.width == 0 || srcheader.height == 0) {
+            return TRUE;
+        }
+        const int w = static_cast<int>(srcheader.width);
+        const int h = static_cast<int>(srcheader.height);
+        const size_t rowBytes = static_cast<size_t>(w) * 4u;
+        const size_t srcStride = (srcheader.stride >= rowBytes) ? static_cast<size_t>(srcheader.stride) : rowBytes;
+        if (static_cast<size_t>(srcheader.cbSize) < srcStride * static_cast<size_t>(h)) {
+            return TRUE;
+        }
 
-    void PruneMasksLocked(ULONGLONG nowMs) {
-        size_t write = 0;
-        for (size_t i = 0; i < maskHistory_.size(); ++i) {
-            if (nowMs >= maskHistory_[i].timeMs && (nowMs - maskHistory_[i].timeMs) <= kMaskHistoryMs) {
-                maskHistory_[write++] = maskHistory_[i];
+        // `clipped` is relative to the requested `srcRect` (0,0 when `srcRect` is clamped inside
+        // virtual screen bounds), so add `reqOriginX/Y` to obtain exact virtual-screen coordinates.
+        cap->originX = cap->reqOriginX + static_cast<int>(clipped.left);
+        cap->originY = cap->reqOriginY + static_cast<int>(clipped.top);
+        cap->width = w;
+        cap->height = h;
+        cap->bgra.resize(rowBytes * static_cast<size_t>(h));
+
+        const uint8_t* src = static_cast<const uint8_t*>(srcdata);
+        for (int y = 0; y < h; ++y) {
+            uint8_t* dstRow = cap->bgra.data() + static_cast<size_t>(y) * rowBytes;
+            const uint8_t* srcRow = src + static_cast<size_t>(y) * srcStride;
+            std::memcpy(dstRow, srcRow, rowBytes);
+            // Force opaque alpha = 255 in BGRX memory layout
+            for (int x = 0; x < w; ++x) {
+                dstRow[static_cast<size_t>(x) * 4u + 3u] = 255u;
             }
         }
-        maskHistory_.resize(write);
+        cap->received = true;
+        return TRUE;
     }
 
-    void AppendMaskLocked(const RECT& r, ULONGLONG nowMs) {
-        if (RectEmpty(r)) return;
-        // Coalesce recent overlapping masks within a 16ms frame bucket to keep the history compact
-        for (size_t i = maskHistory_.size(); i > 0; --i) {
-            TimedMask& m = maskHistory_[i - 1];
-            if (nowMs >= m.timeMs && (nowMs - m.timeMs) <= 16 && RectNearOrOverlap(m.rect, r, 8)) {
-                m.rect = UnionRectSafe(m.rect, r);
-                m.timeMs = nowMs;
-                return;
+    void EnsureThreadStarted() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (threadStarted_) return;
+        stop_ = false;
+        magInitDone_ = false;
+        magInitOk_ = false;
+        threadStarted_ = true;
+        worker_ = std::thread([this]() { WorkerLoop(); });
+    }
+
+    static bool HasLocalPixelChange(
+        const BackdropSnapshot& nextSnap,
+        const BackdropSnapshot* prevSnap,
+        POINT pt) noexcept {
+
+        if (!prevSnap || !prevSnap->Valid()) return true;
+        if (nextSnap.originX != prevSnap->originX ||
+            nextSnap.originY != prevSnap->originY ||
+            nextSnap.width != prevSnap->width ||
+            nextSnap.height != prevSnap->height) {
+            // Compare the 72x72 desktop neighborhood around `pt` in shared virtual-screen coordinates
+            const int x0 = static_cast<int>(pt.x) - 36;
+            const int y0 = static_cast<int>(pt.y) - 36;
+            const int x1 = static_cast<int>(pt.x) + 36;
+            const int y1 = static_cast<int>(pt.y) + 36;
+            for (int sy = y0; sy <= y1; sy += 2) {
+                const int nly = sy - nextSnap.originY;
+                const int ply = sy - prevSnap->originY;
+                if (nly < 0 || nly >= nextSnap.height || ply < 0 || ply >= prevSnap->height) return true;
+                for (int sx = x0; sx <= x1; sx += 2) {
+                    const int nlx = sx - nextSnap.originX;
+                    const int plx = sx - prevSnap->originX;
+                    if (nlx < 0 || nlx >= nextSnap.width || plx < 0 || plx >= prevSnap->width) return true;
+                    const size_t nOff = (static_cast<size_t>(nly) * static_cast<size_t>(nextSnap.width) + static_cast<size_t>(nlx)) * 4u;
+                    const size_t pOff = (static_cast<size_t>(ply) * static_cast<size_t>(prevSnap->width) + static_cast<size_t>(plx)) * 4u;
+                    const int diff =
+                        std::abs(static_cast<int>(nextSnap.bgra[nOff + 0]) - static_cast<int>(prevSnap->bgra[pOff + 0])) +
+                        std::abs(static_cast<int>(nextSnap.bgra[nOff + 1]) - static_cast<int>(prevSnap->bgra[pOff + 1])) +
+                        std::abs(static_cast<int>(nextSnap.bgra[nOff + 2]) - static_cast<int>(prevSnap->bgra[pOff + 2]));
+                    if (diff > 6) return true;
+                }
+            }
+            return false;
+        }
+        const int x0 = std::clamp(static_cast<int>(pt.x) - 36 - nextSnap.originX, 0, nextSnap.width - 1);
+        const int y0 = std::clamp(static_cast<int>(pt.y) - 36 - nextSnap.originY, 0, nextSnap.height - 1);
+        const int x1 = std::clamp(static_cast<int>(pt.x) + 36 - nextSnap.originX, 0, nextSnap.width - 1);
+        const int y1 = std::clamp(static_cast<int>(pt.y) + 36 - nextSnap.originY, 0, nextSnap.height - 1);
+        for (int ly = y0; ly <= y1; ly += 2) {
+            const size_t row = static_cast<size_t>(ly) * static_cast<size_t>(nextSnap.width);
+            for (int lx = x0; lx <= x1; lx += 2) {
+                const size_t off = (row + static_cast<size_t>(lx)) * 4u;
+                const int diff =
+                    std::abs(static_cast<int>(nextSnap.bgra[off + 0]) - static_cast<int>(prevSnap->bgra[off + 0])) +
+                    std::abs(static_cast<int>(nextSnap.bgra[off + 1]) - static_cast<int>(prevSnap->bgra[off + 1])) +
+                    std::abs(static_cast<int>(nextSnap.bgra[off + 2]) - static_cast<int>(prevSnap->bgra[off + 2]));
+                if (diff > 6) return true;
             }
         }
-        if (maskHistory_.size() >= 32) {
-            maskHistory_.erase(maskHistory_.begin());
-        }
-        maskHistory_.push_back({ r, nowMs });
+        return false;
     }
 
     void WorkerLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool comInited = SUCCEEDED(comHr);
+
+        MagApi magApi{};
+        bool magInited = false;
+        if (magApi.Load() && magApi.init()) {
+            magInited = true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            magInitOk_ = magInited;
+            magInitDone_ = true;
+        }
+        initCv_.notify_all();
+
+        // Register invisible host window class once
+        constexpr wchar_t kMagHostClass[] = L"FluidCursorBackdropMagHost";
+        WNDCLASSW hwc{};
+        hwc.lpfnWndProc = DefWindowProcW;
+        hwc.hInstance = GetModuleHandleW(nullptr);
+        hwc.lpszClassName = kMagHostClass;
+        RegisterClassW(&hwc);
+
+        HWND hostWin = nullptr;
+        HWND magWin = nullptr;
+        bool magReady = false;
+        uint64_t appliedExcludeGen = 0;
+
+        // Clean fallback GDI BitBlt resources (ONLY used if Magnification fails AND WDA_EXCLUDEFROMCAPTURE is ON)
         HDC screenDC = nullptr;
         HDC memDC = nullptr;
         HBITMAP dibBmp = nullptr;
         HGDIOBJ oldBmp = nullptr;
         uint8_t* dibBits = nullptr;
+
+        auto releaseMagWindow = [&]() {
+            if (magWin && magApi.setCallback) {
+                magApi.setCallback(magWin, nullptr);
+            }
+            if (hostWin) {
+                DestroyWindow(hostWin);
+                hostWin = nullptr;
+            }
+            magWin = nullptr;
+            magReady = false;
+            appliedExcludeGen = 0;
+            usingMagExclude_.store(false, std::memory_order_release);
+        };
+
+        auto ensureMagWindow = [&](const std::vector<HWND>& excluded, uint64_t excludeGen) -> bool {
+            if (!magInited) return false;
+            if (!hostWin || !magWin || !magReady) {
+                releaseMagWindow();
+                // Unshown WS_POPUP host window (NO WS_VISIBLE -> IsWindowVisible == FALSE -> zero HDR/MPO impact)
+                hostWin = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    kMagHostClass, L"", WS_POPUP,
+                    0, 0, kPatchSize, kPatchSize,
+                    nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                if (!hostWin) return false;
+                SetLayeredWindowAttributes(hostWin, 0, 0, LWA_ALPHA);
+
+                magWin = CreateWindowW(
+                    WC_MAGNIFIER, L"FCBackdropMag", WS_CHILD | WS_VISIBLE,
+                    0, 0, kPatchSize, kPatchSize,
+                    hostWin, nullptr, GetModuleHandleW(nullptr), nullptr);
+                if (!magWin) {
+                    releaseMagWindow();
+                    return false;
+                }
+                if (magApi.setTransform) {
+                    MAGTRANSFORM id{};
+                    id.v[0][0] = 1.0f;
+                    id.v[1][1] = 1.0f;
+                    id.v[2][2] = 1.0f;
+                    magApi.setTransform(magWin, &id);
+                }
+                if (!magApi.setCallback(magWin, StaticMagCallback)) {
+                    releaseMagWindow();
+                    return false;
+                }
+                magReady = true;
+                appliedExcludeGen = 0;
+            }
+            if (appliedExcludeGen != excludeGen || appliedExcludeGen == 0) {
+                std::vector<HWND> list;
+                list.reserve(excluded.size() + 1);
+                for (HWND h : excluded) {
+                    if (h && IsWindow(h)) list.push_back(h);
+                }
+                list.push_back(hostWin);
+                if (!magApi.setFilter(magWin, MW_FILTERMODE_EXCLUDE, static_cast<int>(list.size()), list.data())) {
+                    releaseMagWindow();
+                    return false;
+                }
+                // Pump WC_MAGNIFIER's STA messages and run one warmup source call so DWM commits
+                // MW_FILTERMODE_EXCLUDE before the very first snapshot is published.
+                auto pumpSta = []() {
+                    MSG m{};
+                    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                };
+                pumpSta();
+                TlsCaptureTarget() = nullptr;
+                RECT warmupRect{ 0, 0, kPatchSize, kPatchSize };
+                magApi.setSource(magWin, warmupRect);
+                pumpSta();
+                Sleep(16);
+                pumpSta();
+                appliedExcludeGen = excludeGen ? excludeGen : 1;
+            }
+            usingMagExclude_.store(true, std::memory_order_release);
+            return true;
+        };
 
         auto releaseGdi = [&]() {
             if (memDC && oldBmp) {
@@ -516,6 +484,7 @@ private:
             if (dibBmp) {
                 DeleteObject(dibBmp);
                 dibBmp = nullptr;
+                dibBits = nullptr;
             }
             if (memDC) {
                 DeleteDC(memDC);
@@ -525,7 +494,6 @@ private:
                 ReleaseDC(nullptr, screenDC);
                 screenDC = nullptr;
             }
-            dibBits = nullptr;
         };
 
         auto ensureGdi = [&]() -> bool {
@@ -538,15 +506,15 @@ private:
                 releaseGdi();
                 return false;
             }
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = kPatchSize;
-            bi.bmiHeader.biHeight = -kPatchSize; // top-down 32bpp BGRX
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = kPatchSize;
+            bmi.bmiHeader.biHeight = -kPatchSize; // Top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
             void* bits = nullptr;
-            dibBmp = CreateDIBSection(memDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            dibBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
             if (!dibBmp || !bits) {
                 releaseGdi();
                 return false;
@@ -556,176 +524,175 @@ private:
             return true;
         };
 
-        std::shared_ptr<BackdropSnapshot> prevSnap;
-        std::vector<uint8_t> prevCleanMask;
-        std::vector<RECT> snapshotMasks;
-        snapshotMasks.reserve(36);
         uint64_t seq = 0;
+        std::shared_ptr<BackdropSnapshot> prevSnap;
+        CaptureBuffer magCap{};
+        magCap.bgra.reserve(static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u);
 
         for (;;) {
-            POINT targetPt{};
-            bool excluded = true;
-            RECT headMask{};
-            bool resetGdi = false;
-            std::function<void()> cbCopy;
+            // Drain any STA messages for the hidden magnifier host
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            POINT pt{};
+            bool excludedFromCap = false;
+            bool needReset = false;
+            std::vector<HWND> excludedHwnds;
+            uint64_t excludeGen = 0;
+            std::function<void()> onChangedCopy;
 
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                auto waitDur = [&]() -> std::chrono::milliseconds {
-                    const ULONGLONG now = GetTickCount64();
-                    if (now - lastMotionMs_ < 450) {
-                        return std::chrono::milliseconds(16);
+                while (!stop_ && (!enabled_ || paused_)) {
+                    const bool wasDisabled = !enabled_;
+                    lk.unlock();
+                    if (wasDisabled) {
+                        releaseMagWindow();
+                        releaseGdi();
+                        prevSnap.reset();
                     }
-                    return std::chrono::milliseconds(45);
-                };
-
-                if (stop_) break;
-                if (paused_) {
-                    cv_.wait(lk, [&]() { return stop_ || !paused_; });
-                    if (stop_) break;
-                } else if (!needImmediate_ && seq > 0) {
-                    cv_.wait_for(lk, waitDur(), [&]() { return stop_ || paused_ || needImmediate_; });
-                    if (stop_) break;
-                    if (paused_) continue;
+                    lk.lock();
+                    if (stop_ || (enabled_ && !paused_)) break;
+                    cv_.wait(lk, [this]() { return stop_ || (enabled_ && !paused_); });
                 }
+                if (stop_) break;
 
-                needImmediate_ = false;
-                resetGdi = displayReset_;
+                const ULONGLONG nowMs = GetTickCount64();
+                const bool recentlyMoving = (nowMs >= lastMotionMs_) && (nowMs - lastMotionMs_ < 320);
+                const DWORD intervalMs = recentlyMoving ? 12u : 90u;
+
+                if (!needImmediate_) {
+                    cv_.wait_for(lk, std::chrono::milliseconds(intervalMs), [this]() {
+                        return stop_ || !enabled_ || paused_ || needImmediate_ || displayReset_;
+                    });
+                }
+                if (stop_) break;
+                if (!enabled_ || paused_) continue;
+
+                pt = targetPt_;
+                excludedFromCap = excludedFromCapture_;
+                needReset = displayReset_;
                 displayReset_ = false;
-                targetPt = targetPt_;
-                excluded = excludedFromCapture_;
-                headMask = curHeadMask_;
-                cbCopy = onChanged_;
+                needImmediate_ = false;
+                lastCapturedCenter_ = pt;
+                excludedHwnds = excludedHwnds_;
+                excludeGen = excludeGen_;
+                onChangedCopy = onChanged_;
             }
 
-            if (resetGdi) {
+            if (needReset) {
+                releaseMagWindow();
                 releaseGdi();
                 prevSnap.reset();
-                prevCleanMask.clear();
-            }
-            if (!ensureGdi()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                continue;
             }
 
-            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            const int vw = std::max(GetSystemMetrics(SM_CXVIRTUALSCREEN), 1);
-            const int vh = std::max(GetSystemMetrics(SM_CYVIRTUALSCREEN), 1);
-
-            const int maxOx = std::max(vx, vx + vw - kPatchSize);
-            const int maxOy = std::max(vy, vy + vh - kPatchSize);
-            const int originX = std::clamp(static_cast<int>(targetPt.x) - kPatchSize / 2, vx, maxOx);
-            const int originY = std::clamp(static_cast<int>(targetPt.y) - kPatchSize / 2, vy, maxOy);
-
-            if (!BitBlt(memDC, 0, 0, kPatchSize, kPatchSize, screenDC, originX, originY, SRCCOPY)) {
-                releaseGdi();
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                continue;
-            }
-
-            // Collect all overlay masks submitted BEFORE and DURING BitBlt so no mid-capture tile leaks!
-            snapshotMasks.clear();
-            if (!excluded) {
-                const ULONGLONG postBltMs = GetTickCount64();
-                std::lock_guard<std::mutex> lk(mu_);
-                PruneMasksLocked(postBltMs);
-                for (const TimedMask& tm : maskHistory_) {
-                    snapshotMasks.push_back(tm.rect);
-                }
-                if (!RectEmpty(curHeadMask_)) {
-                    headMask = curHeadMask_;
-                    snapshotMasks.push_back(curHeadMask_);
-                }
-            }
+            const int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const int vWidth = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            const int vHeight = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            const int capW = std::min(kPatchSize, vWidth);
+            const int capH = std::min(kPatchSize, vHeight);
+            const int maxX = vLeft + vWidth - capW;
+            const int maxY = vTop + vHeight - capH;
+            const int originX = std::clamp(static_cast<int>(pt.x) - capW / 2, vLeft, maxX);
+            const int originY = std::clamp(static_cast<int>(pt.y) - capH / 2, vTop, maxY);
 
             auto nextSnap = std::make_shared<BackdropSnapshot>();
-            nextSnap->originX = originX;
-            nextSnap->originY = originY;
-            nextSnap->width = kPatchSize;
-            nextSnap->height = kPatchSize;
-            nextSnap->seq = ++seq;
-            const size_t byteCount = static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u;
-            nextSnap->bgra.resize(byteCount);
+            bool captured = false;
 
-            std::vector<uint8_t> nextCleanMask;
-            if (excluded || snapshotMasks.empty()) {
-                std::memcpy(nextSnap->bgra.data(), dibBits, byteCount);
-                nextCleanMask.assign(static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize), 1u);
-            } else {
-                ReconstructMaskedPatch(
-                    dibBits, originX, originY, kPatchSize,
-                    snapshotMasks, headMask,
-                    prevSnap.get(), prevCleanMask,
-                    nextSnap->bgra.data(), nextCleanMask);
-            }
+            // Primary path: DWM Magnification MW_FILTERMODE_EXCLUDE (zero self-capture, zero WDA DRM flag!)
+            if (ensureMagWindow(excludedHwnds, excludeGen)) {
+                magCap.received = false;
+                magCap.reqOriginX = originX;
+                magCap.reqOriginY = originY;
+                TlsCaptureTarget() = &magCap;
+                RECT srcRect{ originX, originY, originX + capW, originY + capH };
+                const BOOL ok = magApi.setSource(magWin, srcRect);
+                TlsCaptureTarget() = nullptr;
 
-            // Detect whether pixels near the cursor changed so stationary cursors over dynamic
-            // video/UI wake the render thread immediately while static desktops stay 0% idle.
-            bool localChanged = (!prevSnap || !prevSnap->Valid());
-            if (!localChanged) {
-                const int cx = static_cast<int>(targetPt.x);
-                const int cy = static_cast<int>(targetPt.y);
-                constexpr int kCheckHalf = 48;
-                for (int sy = cy - kCheckHalf; sy <= cy + kCheckHalf && !localChanged; sy += 2) {
-                    const int ny = sy - originY;
-                    const int py = sy - prevSnap->originY;
-                    if (ny < 0 || ny >= kPatchSize || py < 0 || py >= prevSnap->height) continue;
-                    for (int sx = cx - kCheckHalf; sx <= cx + kCheckHalf; sx += 2) {
-                        const int nx = sx - originX;
-                        const int px = sx - prevSnap->originX;
-                        if (nx < 0 || nx >= kPatchSize || px < 0 || px >= prevSnap->width) continue;
-                        const size_t nOff = (static_cast<size_t>(ny) * static_cast<size_t>(kPatchSize) + static_cast<size_t>(nx)) * 4u;
-                        const size_t pOff = (static_cast<size_t>(py) * static_cast<size_t>(prevSnap->width) + static_cast<size_t>(px)) * 4u;
-                        if (std::abs(static_cast<int>(nextSnap->bgra[nOff + 0]) - static_cast<int>(prevSnap->bgra[pOff + 0])) > 4 ||
-                            std::abs(static_cast<int>(nextSnap->bgra[nOff + 1]) - static_cast<int>(prevSnap->bgra[pOff + 1])) > 4 ||
-                            std::abs(static_cast<int>(nextSnap->bgra[nOff + 2]) - static_cast<int>(prevSnap->bgra[pOff + 2])) > 4) {
-                            localChanged = true;
-                            break;
-                        }
-                    }
+                if (ok && magCap.received && magCap.width > 0 && magCap.height > 0) {
+                    nextSnap->originX = magCap.originX;
+                    nextSnap->originY = magCap.originY;
+                    nextSnap->width = magCap.width;
+                    nextSnap->height = magCap.height;
+                    nextSnap->seq = ++seq;
+                    nextSnap->bgra = magCap.bgra;
+                    captured = true;
                 }
             }
 
-            prevSnap = nextSnap;
-            prevCleanMask = std::move(nextCleanMask);
+            // Secondary fallback ONLY when WDA_EXCLUDEFROMCAPTURE is explicitly active (still 100% self-capture-free).
+            // Never self-capture our own visible overlay with raw BitBlt!
+            if (!captured && excludedFromCap && ensureGdi()) {
+                if (BitBlt(memDC, 0, 0, kPatchSize, kPatchSize, screenDC, originX, originY, SRCCOPY)) {
+                    nextSnap->originX = originX;
+                    nextSnap->originY = originY;
+                    nextSnap->width = kPatchSize;
+                    nextSnap->height = kPatchSize;
+                    nextSnap->seq = ++seq;
+                    const size_t bytes = static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u;
+                    nextSnap->bgra.resize(bytes);
+                    std::memcpy(nextSnap->bgra.data(), dibBits, bytes);
+                    for (size_t i = 3; i < bytes; i += 4) nextSnap->bgra[i] = 255u;
+                    captured = true;
+                } else {
+                    releaseGdi();
+                }
+            }
 
+            if (!captured) {
+                continue;
+            }
+
+            const bool changed = HasLocalPixelChange(*nextSnap, prevSnap.get(), pt);
+            prevSnap = nextSnap;
             {
-                std::lock_guard<std::mutex> lk(snapMu_);
+                std::lock_guard<std::mutex> slk(snapMu_);
                 latestSnap_ = nextSnap;
             }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                lastCapturedCenter_ = { originX + kPatchSize / 2, originY + kPatchSize / 2 };
-            }
 
-            if (localChanged && cbCopy) {
-                cbCopy();
+            if (changed && onChangedCopy) {
+                onChangedCopy();
             }
         }
 
+        releaseMagWindow();
         releaseGdi();
+        if (magInited && magApi.uninit) {
+            magApi.uninit();
+        }
+        magApi.Unload();
+        if (comInited) {
+            CoUninitialize();
+        }
     }
 
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable initCv_;
+    std::thread worker_;
+    bool threadStarted_ = false;
+    bool magInitDone_ = false;
+    bool magInitOk_ = false;
     bool enabled_ = false;
     bool paused_ = false;
     bool stop_ = false;
-    bool needImmediate_ = false;
     bool displayReset_ = false;
+    bool needImmediate_ = false;
     bool excludedFromCapture_ = false;
-
     POINT targetPt_{ 0, 0 };
     POINT lastCapturedCenter_{ -100000, -100000 };
-    RECT curHeadMask_{};
-    std::vector<TimedMask> maskHistory_;
     ULONGLONG lastMotionMs_ = 0;
-
+    std::vector<HWND> excludedHwnds_;
+    uint64_t excludeGen_ = 1;
     std::function<void()> onChanged_;
-    std::mutex mu_;
-    std::condition_variable cv_;
+    std::atomic<bool> usingMagExclude_{ false };
+
     mutable std::mutex snapMu_;
     std::shared_ptr<const BackdropSnapshot> latestSnap_;
-    std::thread worker_;
 };
 
 } // namespace fc

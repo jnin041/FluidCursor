@@ -259,5 +259,7 @@
   "Apply saved": "Aplicar perfil",
   "Change skin": "Cambiar skin",
   "Advanced tuning": "Ajuste avanzado",
-  "Speed, transitions, path nodes & auto-hide": "Velocidad, transiciones, nodos y ocultado"
+  "Speed, transitions, path nodes & auto-hide": "Velocidad, transiciones, nodos y ocultado",
+  "Live preview": "Vista previa",
+  "Pointer & trail": "Puntero y estela"
 }

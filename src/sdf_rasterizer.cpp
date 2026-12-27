@@ -1125,6 +1125,22 @@ void SdfRasterizer::RenderToBuffer(
 
     const ThemeColors& theme = ResolveThemeCached(cfg);
     const bool useBackdropInvert = cfg.realInvertCursor && showArrow && backdrop && backdrop->Valid();
+    // Compute a single cursor-coherent mid-gray contrast polarity once per frame so subtle
+    // 50%-gray / dithered backgrounds never flip pixel-by-pixel between white and black (moire).
+    float headMidGrayTarget = 0.96f;
+    if (useBackdropInvert) {
+        const int hxs = static_cast<int>(std::lround(snap.headX));
+        const int hys = static_cast<int>(std::lround(snap.headY));
+        const int d = std::max(3, static_cast<int>(std::lround(6.0f * snap.dpiScale)));
+        float sumLuma = 0.0f;
+        const int offsets[5][2] = { { 0, 0 }, { -d, 0 }, { d, 0 }, { 0, -d }, { 0, d } };
+        for (const auto& o : offsets) {
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            backdrop->SampleRGB(hxs + o[0], hys + o[1], r, g, b);
+            sumLuma += 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        }
+        headMidGrayTarget = ((sumLuma * 0.20f) < 0.50f) ? 0.96f : 0.06f;
+    }
     const float breathWave = cfg.breathingEffect
         ? (0.5f + 0.5f * std::sin(snap.timeSec * 2.4f))
         : 0.0f;
@@ -1757,8 +1773,7 @@ void SdfRasterizer::RenderToBuffer(
                             (1.0f - SmoothStep(0.05f, 0.22f, std::abs(bgLuma - 0.5f))) *
                             (1.0f - SmoothStep(0.08f, 0.28f, bgChroma));
                         if (sampledGrayProx > 0.001f) {
-                            const float targetLuma = (bgLuma < 0.5f) ? 0.96f : 0.06f;
-                            sampledInvRGB = Lerp(sampledInvRGB, Vec3{ targetLuma, targetLuma, targetLuma }, sampledGrayProx * 0.82f);
+                            sampledInvRGB = Lerp(sampledInvRGB, Vec3{ headMidGrayTarget, headMidGrayTarget, headMidGrayTarget }, sampledGrayProx * 0.82f);
                         }
                         sampledInvLuma = 0.2126f * sampledInvRGB.x + 0.7152f * sampledInvRGB.y + 0.0722f * sampledInvRGB.z;
                     };

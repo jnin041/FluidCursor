@@ -912,8 +912,11 @@ void CursorGuard::Shutdown() {
     cachedRemoteActive_ = false;
     EmergencyRestoreSystemCursors();
     if (magInitialized_) {
-        MagUninitialize();
+        if (magOwnedLocally_) {
+            MagUninitialize();
+        }
         magInitialized_ = false;
+        magOwnedLocally_ = false;
         if (grabOverride.CanReleaseForShutdown()) grabOverride.Reset();
     }
     grabCacheUntil_ = retryMagAfter_ = 0;
@@ -1197,7 +1200,15 @@ bool CursorGuard::TryAppCursor(HCURSOR cursor, ULONGLONG now, CursorShape& shape
     // An application-owned HCURSOR cannot be hidden via SetSystemCursor. This
     // temporary override leaves GetCursorInfo intact for the next frame.
     if (!grabOverride.IsHidden()) {
-        if (!magInitialized_) magInitialized_ = MagInitialize() != FALSE;
+        if (!magInitialized_) {
+            if (magInitProvider_) {
+                magInitialized_ = magInitProvider_();
+                magOwnedLocally_ = false;
+            } else {
+                magInitialized_ = (MagInitialize() != FALSE);
+                magOwnedLocally_ = magInitialized_;
+            }
+        }
         if (!magInitialized_ || !MagShowSystemCursor(FALSE)) {
             retryMagAfter_ = now + 2000;
             return false;

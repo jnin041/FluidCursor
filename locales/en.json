@@ -259,5 +259,7 @@
   "Apply saved": "Apply saved",
   "Change skin": "Change skin",
   "Advanced tuning": "Advanced tuning",
-  "Speed, transitions, path nodes & auto-hide": "Speed, transitions, path nodes & auto-hide"
+  "Speed, transitions, path nodes & auto-hide": "Speed, transitions, path nodes & auto-hide",
+  "Live preview": "Live preview",
+  "Pointer & trail": "Pointer & trail"
 }

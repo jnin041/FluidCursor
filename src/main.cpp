@@ -1972,6 +1972,10 @@ private:
             timeEndPeriod(1);
             return;
         }
+        backdropSampler.SetExcludedWindows(renderer.GetOverlayWindows());
+        cursorGuard.SetMagInitProvider([&backdropSampler]() {
+            return backdropSampler.EnsureMagInitialized();
+        });
         cursorGuard.Initialize();
 
         POINT initPt{};
@@ -2313,20 +2317,10 @@ private:
 
             std::shared_ptr<const BackdropSnapshot> backdropSnap;
             if (wantBackdropInvert && showCursorShape) {
-                RECT cursorMaskRect{};
-                if (frameSnap.masterOpacity > 0.002f) {
-                    const LONG glowExtra = static_cast<LONG>(std::ceil(std::max(0.0f, activeCfg.glowWidth - 1.0f) * 8.0f * dpiScale));
-                    const LONG pad = static_cast<LONG>(std::ceil(activeCfg.arrowSize * dpiScale * frameSnap.clickScale * 1.55f)) + 18 + glowExtra;
-                    const LONG hx = static_cast<LONG>(std::lround(frameSnap.headX));
-                    const LONG hy = static_cast<LONG>(std::lround(frameSnap.headY));
-                    cursorMaskRect = { hx - pad, hy - pad, hx + pad, hy + pad };
-                }
                 backdropSampler.UpdateHint(
                     curPt,
                     effectiveExcludeFromCapture,
-                    cursorMaskRect,
-                    !frameSnap.isIdle,
-                    &renderer.GetLastSubmittedTiles());
+                    !frameSnap.isIdle);
                 backdropSnap = backdropSampler.GetSnapshot();
             }
 
@@ -2336,9 +2330,6 @@ private:
                 const bool mustSubmit = frameSnap.isIdle || needFinalStaticFrame || (frameSnap.masterOpacity <= 0.002f);
                 bool submitted = renderer.RenderFrame(frameSnap, activeCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
                 if (submitted) {
-                    if (wantBackdropInvert && showCursorShape) {
-                        backdropSampler.RecordSubmittedMasks(renderer.GetLastSubmittedTiles());
-                    }
                     needFinalStaticFrame = false;
                     consecutiveSubmitFailures = 0;
                 } else if (showCursorShape && ++consecutiveSubmitFailures >= 3) {
@@ -2403,8 +2394,8 @@ private:
             }
         }
 
-        backdropSampler.Shutdown();
         cursorGuard.Shutdown();
+        backdropSampler.Shutdown();
         renderer.Shutdown();
         if (cfgChangeHandle) FindCloseChangeNotification(cfgChangeHandle);
         if (frameTimer) CloseHandle(frameTimer);

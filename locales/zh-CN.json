@@ -128,7 +128,7 @@
   "Start with Windows": "开机自动启动",
   "Hide tray icon": "隐藏托盘图标",
   "Effects": "动态特效",
-  "Appearance": "外观预设",
+  "Appearance": "外观样式",
   "Motion": "手感微调",
   "Engine": "引擎与系统",
   "Pointer": "主体",
@@ -148,7 +148,7 @@
   "Best": "推荐",
   "Uninstall overlay": "卸载覆盖",
   "Enable overlay": "一键启用",
-  "Restore defaults": "恢复默认预设",
+  "Restore defaults": "恢复默认设置",
   "Open config file": "打开配置文件",
   "Restore cursors": "立即重置系统光标",
   " - Double-click for settings / right-click for menu": " - 双击打开设置 / 右键快捷菜单",
@@ -259,5 +259,7 @@
   "Apply saved": "应用已保存",
   "Change skin": "更换皮肤",
   "Advanced tuning": "高级微调",
-  "Speed, transitions, path nodes & auto-hide": "触发速度、过渡时长、轨迹节点与静止隐藏"
+  "Speed, transitions, path nodes & auto-hide": "触发速度、过渡时长、轨迹节点与静止隐藏",
+  "Live preview": "实时预览",
+  "Pointer & trail": "指针与拖尾"
 }

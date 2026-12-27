@@ -259,5 +259,7 @@
   "Apply saved": "Применить",
   "Change skin": "Выбрать скин",
   "Advanced tuning": "Расширенные",
-  "Speed, transitions, path nodes & auto-hide": "Скорость, переходы, узлы и скрытие"
+  "Speed, transitions, path nodes & auto-hide": "Скорость, переходы, узлы и скрытие",
+  "Live preview": "Живой просмотр",
+  "Pointer & trail": "Курсор и шлейф"
 }
