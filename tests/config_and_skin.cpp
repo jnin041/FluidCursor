@@ -51,19 +51,47 @@ int main() {
         std::wstring portableResolved = fc::ConfigManager::ResolveConfigPath(tmpDir.wstring());
         CHECK(portableResolved == (tmpDir / L"config.json").wstring());
 
-        // Atomic save + reload + offset clamp
+        // Atomic save + reload + offset clamp + SavedProfile round-trip without key leakage
         fc::ConfigManager mgr(portableResolved);
         fc::AppConfig cfg{};
+        cfg.cursorStyle = fc::CursorStyle::PaperPlane;
+        cfg.trailStyle = fc::TrailStyle::Neon;
+        cfg.arrowSize = 31.0f;
+        cfg.customColorHex = "#112233";
         cfg.customSkinOffsetX = -18.0f;
         cfg.customSkinOffsetY = 27.0f;
         cfg.excludeFromCapture = false;
+        cfg.SaveCurrentToProfile();
+        CHECK(cfg.savedProfile.valid);
+
+        // Switch to a different preset after saving profile; root config must reflect the new preset,
+        // NOT leak fields from savedProfile on reload!
+        cfg.ApplyPreset(fc::ThemePreset::Obsidian);
+        CHECK(cfg.cursorStyle == fc::CursorStyle::Classic);
         mgr.UpdateConfig(cfg, true);
 
         fc::ConfigManager mgr2(portableResolved);
         CHECK(mgr2.Load());
+        CHECK(mgr2.Get().cursorStyle == fc::CursorStyle::Classic);
         CHECK(std::abs(mgr2.Get().customSkinOffsetX - (-18.0f)) < 0.01f);
         CHECK(std::abs(mgr2.Get().customSkinOffsetY - 27.0f) < 0.01f);
         CHECK(!mgr2.Get().excludeFromCapture);
+        CHECK(mgr2.Get().savedProfile.valid);
+        CHECK(mgr2.Get().savedProfile.cursorStyle == fc::CursorStyle::PaperPlane);
+        CHECK(mgr2.Get().savedProfile.trailStyle == fc::TrailStyle::Neon);
+        CHECK(std::abs(mgr2.Get().savedProfile.arrowSize - 31.0f) < 0.01f);
+
+        fc::AppConfig restored = mgr2.Get();
+        CHECK(restored.ApplySavedProfile());
+        CHECK(restored.cursorStyle == fc::CursorStyle::PaperPlane);
+        CHECK(restored.trailStyle == fc::TrailStyle::Neon);
+        CHECK(std::abs(restored.arrowSize - 31.0f) < 0.01f);
+        CHECK(restored.customColorHex == "#112233");
+
+        // ResetToDefaults must keep the user's saved profile intact
+        mgr2.ResetToDefaults();
+        CHECK(mgr2.Get().savedProfile.valid);
+        CHECK(mgr2.Get().savedProfile.cursorStyle == fc::CursorStyle::PaperPlane);
 
         fc::AppConfig outOfRange{};
         outOfRange.customSkinOffsetX = 999.0f;

@@ -54,7 +54,7 @@ struct SettingsLayoutTest {
             return;
         }
         const HGDIOBJ old = SelectObject(dc, bitmap);
-        const int width = ui.S(740), height = ui.S(620);
+        const int width = ui.S(740), height = ui.S(640);
         ui.languagePopupOpen_ = true;
         for (const UINT dpi : dpis) {
             ui.dpi_ = dpi;
@@ -104,13 +104,23 @@ struct SettingsLayoutTest {
                     ui.currentCfg_.language = state % 2 ? "auto" : lang;
                     ui.currentCfg_.gpuAcceleration = state % 3 != 0;
                     ui.currentCfg_.cpuRendering = state % 3 == 1;
+                    ui.currentCfg_.hardwareCursorMode = (state % 2 != 0);
+                    ui.currentCfg_.autoHardwareCursorInRemote = (state % 3 != 0);
+                    if (state == 4) {
+                        ui.currentCfg_.cursorStyle = CursorStyle::CustomSkin;
+                        ui.currentCfg_.customSkinPath = "C:\\Skins\\pointer.png";
+                        ui.currentCfg_.SaveCurrentToProfile();
+                    } else if (state == 5) {
+                        ui.currentCfg_.ClearSavedProfile();
+                    }
+                    ui.advancedMotionOpen_ = (state % 2 != 0);
                     ui.currentUIAccess_ = state % 2 != 0;
                     ui.currentEnabled_ = state % 2 == 0;
                     ui.currentAutoStart_ = state % 2 != 0;
                     for (int tab = 0; tab < 3; ++tab) {
                         ui.activeTab_ = tab;
                         ui.RebuildLayout();
-                        const int width = ui.S(740), height = ui.S(620);
+                        const int width = ui.S(740), height = ui.S(640);
                         std::vector<std::pair<SettingsUI::TextBounds, std::wstring>> seen;
                         // Left rail text columns: icon tabs start after the icon (x+38),
                         // while the icon-less rows (Effects, Language, bottom actions)
@@ -206,7 +216,7 @@ struct SettingsLayoutTest {
                         std::fwprintf(stderr, L"Missing selected language option: %hs, DPI %u, option %hs\n",
                                       id.c_str(), dpi, selection.c_str());
                     }
-                    const int width = ui.S(740), height = ui.S(620);
+                    const int width = ui.S(740), height = ui.S(640);
                     const RECT popup = ui.LanguagePopupBounds(width, height);
                     RECT anchor{};
                     bool foundAnchor = false;
@@ -458,7 +468,7 @@ struct SettingsLayoutTest {
             ui.languagePopupFocus_ = 0;
             ui.languagePopupHover_ = -1;
             const auto options = ui.LanguageOptions();
-            const int width = ui.S(740), height = ui.S(620);
+            const int width = ui.S(740), height = ui.S(640);
             const RECT popup = ui.LanguagePopupBounds(width, height);
             ++checks;
             if (!Positive(popup) || !Inside(popup, width, height)) {
@@ -508,7 +518,7 @@ struct SettingsLayoutTest {
         ui.currentCfg_.language = "fr";
         ui.activeTab_ = 0;
         ui.RebuildLayout();
-        const int width = ui.S(740), height = ui.S(620);
+        const int width = ui.S(740), height = ui.S(640);
         ui.languagePopupOpen_ = true;
         ui.languagePopupFocus_ = 3;
         ui.languagePopupHover_ = 0;

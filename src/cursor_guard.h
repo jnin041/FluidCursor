@@ -101,6 +101,13 @@ public:
     // Throttled (1000ms) detection of active remote desktop / Parsec streaming session
     bool IsRemoteSessionActive(ULONGLONG nowMs);
 
+    // Throttled (250ms) check of whether the current foreground window (fullscreen game or
+    // blacklisted process) should suspend overlays entirely (allowing SW_HIDE for HDR/DirectFlip).
+    bool ShouldSuspendForForeground(
+        bool pauseInFullscreen,
+        const std::vector<std::string>& disabledProcesses,
+        ULONGLONG nowMs);
+
     // Update hiding/hardware slot state and detect exact active cursor shape.
     // desktopAccessible is false when UAC Secure Desktop or Lock Screen is active.
     CursorGuardState Update(

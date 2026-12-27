@@ -64,6 +64,39 @@ struct ThemeColors {
     float glowBoost = 0.0f;
 };
 
+struct SavedProfile {
+    bool valid = false;
+    CursorStyle cursorStyle = CursorStyle::Skydive;
+    TrailStyle trailStyle = TrailStyle::Minimal;
+    MorphAnimStyle morphAnimation = MorphAnimStyle::Spin;
+    bool enableTrail = true;
+    bool enableMorph = true;
+    bool realInvertCursor = true;
+    bool breathingEffect = false;
+    bool speedColors = false;
+    bool slashEffect = false;
+    bool sparkParticles = false;
+    bool physicsMotionBlur = false;
+    bool clickPulse = true;
+    float arrowSize = 22.0f;
+    float glowStrength = 0.14f;
+    float glowWidth = 1.0f;
+    float trailWidth = 16.0f;
+    float trailDurationMs = 145.0f;
+    float trailOpacity = 0.46f;
+    float morphStartSpeed = 260.0f;
+    float morphInMs = 70.0f;
+    float morphOutMs = 125.0f;
+    int maxTrailNodes = 48;
+    std::string customColorHex = "#1E222B";
+    std::string customAccentHex = "#FFFFFF";
+    std::string customGlowColor2Hex = "";
+    std::string customTrailHex = "#3D4454";
+    std::string customSkinPath = "";
+    float customSkinOffsetX = 0.0f;
+    float customSkinOffsetY = 0.0f;
+};
+
 struct AppConfig {
     std::string language = "auto";
     ThemePreset preset = ThemePreset::Invert;
@@ -126,10 +159,16 @@ struct AppConfig {
     float customSkinOffsetX = 0.0f;
     float customSkinOffsetY = 0.0f;
 
+    // Optional user-saved snapshot so switching built-in presets never loses custom tuning
+    SavedProfile savedProfile{};
+
     ThemeColors ResolveTheme() const;
     void ApplyPreset(ThemePreset p);
     ThemePreset DetectMatchingPreset() const;
     void SyncPresetFromValues();
+    void SaveCurrentToProfile();
+    bool ApplySavedProfile();
+    void ClearSavedProfile();
 };
 
 class ConfigManager {

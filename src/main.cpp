@@ -2158,6 +2158,18 @@ private:
             }
             prevPreferHardware = preferHardware;
 
+            // Truly SW_HIDE all overlay HWNDs while paused, desktop-locked, or in a fullscreen game /
+            // disabled process so Windows DWM DirectFlip / MPO / NVIDIA RTX HDR stay 100% active without
+            // needing to exit FluidCursor; unhide overlay[0] BEFORE CursorGuard::Update on resume!
+            const bool suspendOverlays =
+                !effectiveEnabled ||
+                !desktopAccessible ||
+                cursorGuard.ShouldSuspendForForeground(
+                    activeCfg.pauseInFullscreen,
+                    activeCfg.disabledProcesses,
+                    tickMs);
+            renderer.SetOverlaySuspended(suspendOverlays);
+
             CursorGuardState guard = cursorGuard.Update(
                 effectiveEnabled,
                 wantHideCursors,
@@ -2302,13 +2314,19 @@ private:
             std::shared_ptr<const BackdropSnapshot> backdropSnap;
             if (wantBackdropInvert && showCursorShape) {
                 RECT cursorMaskRect{};
-                if (frameSnap.masterOpacity > 0.002f && frameSnap.morph < 0.92f) {
-                    const LONG pad = static_cast<LONG>(std::ceil(activeCfg.arrowSize * dpiScale * frameSnap.clickScale * 1.48f)) + 14;
+                if (frameSnap.masterOpacity > 0.002f) {
+                    const LONG glowExtra = static_cast<LONG>(std::ceil(std::max(0.0f, activeCfg.glowWidth - 1.0f) * 8.0f * dpiScale));
+                    const LONG pad = static_cast<LONG>(std::ceil(activeCfg.arrowSize * dpiScale * frameSnap.clickScale * 1.55f)) + 18 + glowExtra;
                     const LONG hx = static_cast<LONG>(std::lround(frameSnap.headX));
                     const LONG hy = static_cast<LONG>(std::lround(frameSnap.headY));
                     cursorMaskRect = { hx - pad, hy - pad, hx + pad, hy + pad };
                 }
-                backdropSampler.UpdateHint(curPt, effectiveExcludeFromCapture, cursorMaskRect, !frameSnap.isIdle);
+                backdropSampler.UpdateHint(
+                    curPt,
+                    effectiveExcludeFromCapture,
+                    cursorMaskRect,
+                    !frameSnap.isIdle,
+                    &renderer.GetLastSubmittedTiles());
                 backdropSnap = backdropSampler.GetSnapshot();
             }
 
@@ -2318,6 +2336,9 @@ private:
                 const bool mustSubmit = frameSnap.isIdle || needFinalStaticFrame || (frameSnap.masterOpacity <= 0.002f);
                 bool submitted = renderer.RenderFrame(frameSnap, activeCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
                 if (submitted) {
+                    if (wantBackdropInvert && showCursorShape) {
+                        backdropSampler.RecordSubmittedMasks(renderer.GetLastSubmittedTiles());
+                    }
                     needFinalStaticFrame = false;
                     consecutiveSubmitFailures = 0;
                 } else if (showCursorShape && ++consecutiveSubmitFailures >= 3) {

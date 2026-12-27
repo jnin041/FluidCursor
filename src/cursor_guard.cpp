@@ -1559,6 +1559,25 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
     return false;
 }
 
+bool CursorGuard::ShouldSuspendForForeground(
+    bool pauseInFullscreen,
+    const std::vector<std::string>& disabledProcesses,
+    ULONGLONG nowMs) {
+    if (!pauseInFullscreen && disabledProcesses.empty()) {
+        cachedFullscreen_ = false;
+        return false;
+    }
+    HWND foreground = GetForegroundWindow();
+    if (foreground != lastForeground_ || nowMs - lastFullscreenCheckMs_ >= 250) {
+        lastForeground_ = foreground;
+        lastFullscreenCheckMs_ = nowMs;
+        cachedFullscreen_ =
+            (pauseInFullscreen && IsFullscreenAppActive(foreground)) ||
+            IsDisabledProcessForeground(foreground, disabledProcesses);
+    }
+    return cachedFullscreen_;
+}
+
 CursorGuardState CursorGuard::Update(
     bool userEnabled,
     bool wantHideSystemCursors,
@@ -1584,19 +1603,9 @@ CursorGuardState CursorGuard::Update(
     }
 
     const ULONGLONG nowMs = GetTickCount64();
-    if (pauseInFullscreen || !disabledProcesses.empty()) {
-        HWND foreground = GetForegroundWindow();
-        if (foreground != lastForeground_ || nowMs - lastFullscreenCheckMs_ >= 250) {
-            lastForeground_ = foreground;
-            lastFullscreenCheckMs_ = nowMs;
-            cachedFullscreen_ =
-                (pauseInFullscreen && IsFullscreenAppActive(foreground)) ||
-                IsDisabledProcessForeground(foreground, disabledProcesses);
-        }
-        if (cachedFullscreen_) {
-            ApplySlotMode(HardwareSlotMode::Native);
-            return result;
-        }
+    if (ShouldSuspendForForeground(pauseInFullscreen, disabledProcesses, nowMs)) {
+        ApplySlotMode(HardwareSlotMode::Native);
+        return result;
     }
 
     const bool wantCustomHw = wantHideSystemCursors && preferHardwareCursor && hasCustomHardwareCursors_;

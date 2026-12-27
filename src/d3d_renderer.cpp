@@ -579,6 +579,7 @@ bool D3DRenderer::EnsureOverlayWindowCount(size_t count) {
         overlayHwnds_.push_back(hwnd);
         overlayHasContent_.push_back(false);
         overlayCommittedBlank_.push_back(false);
+        overlayWindowShown_.push_back(true);
         SubmitTransparentOneByOne(overlayHwnds_.size() - 1);
     }
     return overlayHwnds_.size() >= clamped;
@@ -624,8 +625,43 @@ bool D3DRenderer::SetCaptureExclusion(bool excludeFromCapture) {
     return true;
 }
 
+void D3DRenderer::SetOverlaySuspended(bool suspended) {
+    if (overlayHwnds_.empty()) {
+        overlaySuspended_ = suspended;
+        return;
+    }
+    if (suspended) {
+        if (!overlaySuspended_) {
+            SubmitAllTransparent();
+            for (size_t i = 0; i < overlayHwnds_.size(); ++i) {
+                HWND hwnd = overlayHwnds_[i];
+                if (hwnd && IsWindow(hwnd) && overlayWindowShown_[i]) {
+                    ShowWindow(hwnd, SW_HIDE);
+                    overlayWindowShown_[i] = false;
+                }
+            }
+            lastSubmittedTiles_.clear();
+            overlaySuspended_ = true;
+        }
+    } else if (overlaySuspended_ || (!overlayWindowShown_.empty() && !overlayWindowShown_[0])) {
+        overlaySuspended_ = false;
+        HWND hwnd0 = overlayHwnds_[0];
+        if (hwnd0 && IsWindow(hwnd0)) {
+            ShowWindow(hwnd0, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd0, HWND_TOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            overlayWindowShown_[0] = true;
+        }
+        staticCache_.valid = false;
+    }
+}
+
 void D3DRenderer::RefreshOverlayTopmost() {
-    for (HWND hwnd : overlayHwnds_) {
+    for (size_t i = 0; i < overlayHwnds_.size(); ++i) {
+        if (i < overlayWindowShown_.size() && !overlayWindowShown_[i]) continue;
+        HWND hwnd = overlayHwnds_[i];
         if (hwnd && IsWindow(hwnd)) {
             // Overlay HWNDs belong to the calling render thread, so synchronous SetWindowPos
             // completes immediately without cross-thread deadlock or async Z-order race!
@@ -715,6 +751,15 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
     HWND hwnd = overlayHwnds_[windowIdx];
     if (!hwnd || !IsWindow(hwnd) || !memDC_) return false;
 
+    const bool wasHidden = (windowIdx < overlayWindowShown_.size() && !overlayWindowShown_[windowIdx]);
+    if (wasHidden) {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, ptDst.x, ptDst.y, sz.cx, sz.cy,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        overlayWindowShown_[windowIdx] = true;
+        moveOnly = false;
+    }
+
     if (moveOnly) {
         if (UpdateLayeredWindow(hwnd, nullptr, &ptDst, nullptr, nullptr, nullptr, 0, nullptr, 0)) {
             return true;
@@ -739,6 +784,7 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
         screenDC_ = freshDc;
     }
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if (windowIdx < overlayWindowShown_.size()) overlayWindowShown_[windowIdx] = true;
     SetWindowPos(hwnd, HWND_TOPMOST, ptDst.x, ptDst.y, sz.cx, sz.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
     return UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
 }
@@ -760,6 +806,10 @@ void D3DRenderer::SubmitTransparentOneByOne(size_t windowIdx) {
     bf.SourceConstantAlpha = 255;
     bf.AlphaFormat = AC_SRC_ALPHA;
     UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA);
+    if (windowIdx > 0 && windowIdx < overlayWindowShown_.size() && overlayWindowShown_[windowIdx]) {
+        ShowWindow(hwnd, SW_HIDE);
+        overlayWindowShown_[windowIdx] = false;
+    }
     overlayHasContent_[windowIdx] = false;
     overlayCommittedBlank_[windowIdx] = true;
     if (windowIdx == 0) {
@@ -768,6 +818,7 @@ void D3DRenderer::SubmitTransparentOneByOne(size_t windowIdx) {
 }
 
 void D3DRenderer::SubmitAllTransparent() {
+    lastSubmittedTiles_.clear();
     for (size_t i = 0; i < overlayHwnds_.size(); ++i) {
         if (overlayHasContent_[i] || !overlayCommittedBlank_[i]) {
             SubmitTransparentOneByOne(i);
@@ -794,6 +845,9 @@ void D3DRenderer::DestroyOverlayWindow() {
     overlayHwnds_.clear();
     overlayHasContent_.clear();
     overlayCommittedBlank_.clear();
+    overlayWindowShown_.clear();
+    lastSubmittedTiles_.clear();
+    overlaySuspended_ = false;
     hInstance_ = nullptr;
     staticCache_.valid = false;
 }
@@ -1239,6 +1293,7 @@ bool D3DRenderer::RenderFrame(
             POINT ptDst{ x0, y0 };
             SIZE sz{ w, h };
             if (CommitLayeredWindow(0, ptDst, sz, true)) {
+                lastSubmittedTiles_.assign(1, RECT{ x0, y0, x0 + w, y0 + h });
                 return true;
             }
             // Fall through to full re-render on recovery
@@ -1269,6 +1324,7 @@ bool D3DRenderer::RenderFrame(
             return false;
         }
 
+        lastSubmittedTiles_.assign(1, RECT{ x0, y0, x0 + w, y0 + h });
         overlayHasContent_[0] = true;
         overlayCommittedBlank_[0] = false;
         if (staticEligible) {
@@ -1320,6 +1376,7 @@ bool D3DRenderer::RenderFrame(
     bf.AlphaFormat = AC_SRC_ALPHA;
     POINT ptSrc{ 0, 0 };
 
+    lastSubmittedTiles_.clear();
     for (size_t i = 0; i < activeCount; ++i) {
         const RECT& tr = tiles[i];
         const LONG x0 = tr.left;
@@ -1357,6 +1414,7 @@ bool D3DRenderer::RenderFrame(
         if (!CommitLayeredWindow(i, ptDst, sz, false)) {
             return false;
         }
+        lastSubmittedTiles_.push_back(RECT{ x0, y0, x0 + w, y0 + h });
         overlayHasContent_[i] = true;
         overlayCommittedBlank_[i] = false;
     }

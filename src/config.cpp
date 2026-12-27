@@ -176,6 +176,63 @@ bool ExtractJsonStringArray(const std::string& json, const std::string& key, std
     return true;
 }
 
+bool ExtractAndStripJsonObject(
+    const std::string& json,
+    const std::string& key,
+    std::string& outObj,
+    std::string& outWithoutObj) {
+
+    const std::string pat = "\"" + key + "\"";
+    size_t keyPos = json.find(pat);
+    if (keyPos == std::string::npos) {
+        outWithoutObj = json;
+        return false;
+    }
+    size_t colon = json.find(':', keyPos + pat.size());
+    if (colon == std::string::npos) {
+        outWithoutObj = json;
+        return false;
+    }
+    size_t lb = colon + 1;
+    while (lb < json.size() && std::isspace(static_cast<unsigned char>(json[lb]))) ++lb;
+    if (lb >= json.size() || json[lb] != '{') {
+        outWithoutObj = json;
+        return false;
+    }
+    int depth = 0;
+    bool inStr = false;
+    size_t rb = std::string::npos;
+    for (size_t i = lb; i < json.size(); ++i) {
+        char c = json[i];
+        if (inStr) {
+            if (c == '\\' && i + 1 < json.size()) {
+                ++i;
+            } else if (c == '"') {
+                inStr = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            inStr = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                rb = i;
+                break;
+            }
+        }
+    }
+    if (rb == std::string::npos) {
+        outWithoutObj = json;
+        return false;
+    }
+    outObj = json.substr(lb, rb - lb + 1);
+    outWithoutObj = json.substr(0, keyPos) + json.substr(rb + 1);
+    return true;
+}
+
 bool GetFileLastWriteTime(const std::wstring& path, FILETIME& ft) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
@@ -750,6 +807,81 @@ void AppConfig::SyncPresetFromValues() {
     preset = DetectMatchingPreset();
 }
 
+void AppConfig::SaveCurrentToProfile() {
+    SavedProfile sp{};
+    sp.valid = true;
+    sp.cursorStyle = cursorStyle;
+    sp.trailStyle = trailStyle;
+    sp.morphAnimation = morphAnimation;
+    sp.enableTrail = enableTrail;
+    sp.enableMorph = enableMorph;
+    sp.realInvertCursor = realInvertCursor;
+    sp.breathingEffect = breathingEffect;
+    sp.speedColors = speedColors;
+    sp.slashEffect = slashEffect;
+    sp.sparkParticles = sparkParticles;
+    sp.physicsMotionBlur = physicsMotionBlur;
+    sp.clickPulse = clickPulse;
+    sp.arrowSize = arrowSize;
+    sp.glowStrength = glowStrength;
+    sp.glowWidth = glowWidth;
+    sp.trailWidth = trailWidth;
+    sp.trailDurationMs = trailDurationMs;
+    sp.trailOpacity = trailOpacity;
+    sp.morphStartSpeed = morphStartSpeed;
+    sp.morphInMs = morphInMs;
+    sp.morphOutMs = morphOutMs;
+    sp.maxTrailNodes = maxTrailNodes;
+    sp.customColorHex = customColorHex;
+    sp.customAccentHex = customAccentHex;
+    sp.customGlowColor2Hex = customGlowColor2Hex;
+    sp.customTrailHex = customTrailHex;
+    sp.customSkinPath = customSkinPath;
+    sp.customSkinOffsetX = customSkinOffsetX;
+    sp.customSkinOffsetY = customSkinOffsetY;
+    savedProfile = std::move(sp);
+}
+
+bool AppConfig::ApplySavedProfile() {
+    if (!savedProfile.valid) return false;
+    cursorStyle = savedProfile.cursorStyle;
+    trailStyle = savedProfile.trailStyle;
+    morphAnimation = savedProfile.morphAnimation;
+    enableTrail = savedProfile.enableTrail;
+    enableMorph = savedProfile.enableMorph;
+    realInvertCursor = savedProfile.realInvertCursor;
+    breathingEffect = savedProfile.breathingEffect;
+    speedColors = savedProfile.speedColors;
+    slashEffect = savedProfile.slashEffect;
+    sparkParticles = savedProfile.sparkParticles;
+    physicsMotionBlur = savedProfile.physicsMotionBlur;
+    clickPulse = savedProfile.clickPulse;
+    arrowSize = savedProfile.arrowSize;
+    glowStrength = savedProfile.glowStrength;
+    glowWidth = savedProfile.glowWidth;
+    trailWidth = savedProfile.trailWidth;
+    trailDurationMs = savedProfile.trailDurationMs;
+    trailOpacity = savedProfile.trailOpacity;
+    morphStartSpeed = savedProfile.morphStartSpeed;
+    morphFullSpeed = std::max(morphStartSpeed + 480.0f, 920.0f);
+    morphInMs = savedProfile.morphInMs;
+    morphOutMs = savedProfile.morphOutMs;
+    maxTrailNodes = savedProfile.maxTrailNodes;
+    customColorHex = savedProfile.customColorHex;
+    customAccentHex = savedProfile.customAccentHex;
+    customGlowColor2Hex = savedProfile.customGlowColor2Hex;
+    customTrailHex = savedProfile.customTrailHex;
+    customSkinPath = savedProfile.customSkinPath;
+    customSkinOffsetX = savedProfile.customSkinOffsetX;
+    customSkinOffsetY = savedProfile.customSkinOffsetY;
+    SyncPresetFromValues();
+    return true;
+}
+
+void AppConfig::ClearSavedProfile() {
+    savedProfile = SavedProfile{};
+}
+
 ConfigManager::ConfigManager(const std::wstring& path) : path_(path) {}
 
 std::wstring ConfigManager::GetAppDataDirectory() {
@@ -811,7 +943,10 @@ bool ConfigManager::Load() {
     }
     std::stringstream ss;
     ss << ifs.rdbuf();
-    std::string content = ss.str();
+    std::string rawContent = ss.str();
+    std::string savedProfileJson;
+    std::string content;
+    const bool hasSavedProfileObj = ExtractAndStripJsonObject(rawContent, "savedProfile", savedProfileJson, content);
 
     std::string sVal;
     config_.language = "auto";
@@ -893,6 +1028,45 @@ bool ConfigManager::Load() {
         if (!hasCustomTrail || config_.customTrailHex.empty()) config_.customTrailHex = tpl.customTrailHex;
     }
 
+    config_.savedProfile = SavedProfile{};
+    if (hasSavedProfileObj && !savedProfileJson.empty()) {
+        SavedProfile sp{};
+        sp.valid = true;
+        std::string spStr;
+        if (ExtractJsonString(savedProfileJson, "cursorStyle", spStr)) sp.cursorStyle = ParseCursorStyleKey(spStr);
+        if (ExtractJsonString(savedProfileJson, "trailStyle", spStr)) sp.trailStyle = ParseTrailStyleKey(spStr);
+        if (ExtractJsonString(savedProfileJson, "morphAnimation", spStr)) sp.morphAnimation = ParseMorphAnimStyleKey(spStr);
+        ExtractJsonBool(savedProfileJson, "enableTrail", sp.enableTrail);
+        ExtractJsonBool(savedProfileJson, "enableMorph", sp.enableMorph);
+        ExtractJsonBool(savedProfileJson, "realInvertCursor", sp.realInvertCursor);
+        ExtractJsonBool(savedProfileJson, "breathingEffect", sp.breathingEffect);
+        ExtractJsonBool(savedProfileJson, "speedColors", sp.speedColors);
+        ExtractJsonBool(savedProfileJson, "slashEffect", sp.slashEffect);
+        ExtractJsonBool(savedProfileJson, "sparkParticles", sp.sparkParticles);
+        ExtractJsonBool(savedProfileJson, "physicsMotionBlur", sp.physicsMotionBlur);
+        ExtractJsonBool(savedProfileJson, "clickPulse", sp.clickPulse);
+        ExtractJsonFloat(savedProfileJson, "arrowSize", sp.arrowSize);
+        ExtractJsonFloat(savedProfileJson, "glowStrength", sp.glowStrength);
+        ExtractJsonFloat(savedProfileJson, "glowWidth", sp.glowWidth);
+        ExtractJsonFloat(savedProfileJson, "trailWidth", sp.trailWidth);
+        ExtractJsonFloat(savedProfileJson, "trailDurationMs", sp.trailDurationMs);
+        ExtractJsonFloat(savedProfileJson, "trailOpacity", sp.trailOpacity);
+        ExtractJsonFloat(savedProfileJson, "morphStartSpeed", sp.morphStartSpeed);
+        ExtractJsonFloat(savedProfileJson, "morphInMs", sp.morphInMs);
+        ExtractJsonFloat(savedProfileJson, "morphOutMs", sp.morphOutMs);
+        ExtractJsonInt(savedProfileJson, "maxTrailNodes", sp.maxTrailNodes);
+        ExtractJsonString(savedProfileJson, "customColor", sp.customColorHex);
+        ExtractJsonString(savedProfileJson, "customAccent", sp.customAccentHex);
+        if (!ExtractJsonString(savedProfileJson, "customGlowColor2", sp.customGlowColor2Hex)) {
+            sp.customGlowColor2Hex.clear();
+        }
+        ExtractJsonString(savedProfileJson, "customTrailColor", sp.customTrailHex);
+        ExtractJsonString(savedProfileJson, "customSkinPath", sp.customSkinPath);
+        ExtractJsonFloat(savedProfileJson, "customSkinOffsetX", sp.customSkinOffsetX);
+        ExtractJsonFloat(savedProfileJson, "customSkinOffsetY", sp.customSkinOffsetY);
+        config_.savedProfile = std::move(sp);
+    }
+
     // Always-on core fusion & directional recovery behaviors (options removed from UI per v1.5)
     config_.hideSystemArrow = true;
     config_.directionalRecovery = true;
@@ -920,6 +1094,21 @@ void ConfigManager::ClampConfig(AppConfig& cfg) {
     cfg.remoteCursorScale = std::clamp(cfg.remoteCursorScale, 0.20f, 2.50f);
     cfg.customSkinOffsetX = std::clamp(cfg.customSkinOffsetX, -60.0f, 60.0f);
     cfg.customSkinOffsetY = std::clamp(cfg.customSkinOffsetY, -60.0f, 60.0f);
+    if (cfg.savedProfile.valid) {
+        auto& sp = cfg.savedProfile;
+        sp.arrowSize        = std::clamp(sp.arrowSize, 12.0f, 56.0f);
+        sp.glowStrength     = std::clamp(sp.glowStrength, 0.0f, 1.0f);
+        sp.glowWidth        = std::clamp(sp.glowWidth, 0.30f, 3.00f);
+        sp.trailWidth       = std::clamp(sp.trailWidth, 3.0f, 32.0f);
+        sp.trailDurationMs  = std::clamp(sp.trailDurationMs, 60.0f, 600.0f);
+        sp.trailOpacity     = std::clamp(sp.trailOpacity, 0.05f, 1.0f);
+        sp.morphStartSpeed  = std::clamp(sp.morphStartSpeed, 40.0f, 1200.0f);
+        sp.morphInMs        = std::clamp(sp.morphInMs, 15.0f, 300.0f);
+        sp.morphOutMs       = std::clamp(sp.morphOutMs, 30.0f, 500.0f);
+        sp.maxTrailNodes    = std::clamp(sp.maxTrailNodes, 12, 128);
+        sp.customSkinOffsetX = std::clamp(sp.customSkinOffsetX, -60.0f, 60.0f);
+        sp.customSkinOffsetY = std::clamp(sp.customSkinOffsetY, -60.0f, 60.0f);
+    }
     cfg.hideSystemArrow = true;
     cfg.directionalRecovery = true;
 }
@@ -1037,7 +1226,43 @@ bool ConfigManager::Save() const {
         ofs << "  \"customTrailColor\": \"" << EscapeJsonString(config_.customTrailHex) << "\",\n";
         ofs << "  \"customSkinPath\": \"" << EscapeJsonString(config_.customSkinPath) << "\",\n";
         ofs << "  \"customSkinOffsetX\": " << config_.customSkinOffsetX << ",\n";
-        ofs << "  \"customSkinOffsetY\": " << config_.customSkinOffsetY << "\n";
+        ofs << "  \"customSkinOffsetY\": " << config_.customSkinOffsetY;
+        if (config_.savedProfile.valid) {
+            const auto& sp = config_.savedProfile;
+            ofs << ",\n  \"savedProfile\": {\n";
+            ofs << "    \"cursorStyle\": \"" << CursorStyleKeyName(sp.cursorStyle) << "\",\n";
+            ofs << "    \"trailStyle\": \"" << TrailStyleKeyName(sp.trailStyle) << "\",\n";
+            ofs << "    \"morphAnimation\": \"" << MorphAnimStyleKeyName(sp.morphAnimation) << "\",\n";
+            ofs << "    \"enableTrail\": " << (sp.enableTrail ? "true" : "false") << ",\n";
+            ofs << "    \"enableMorph\": " << (sp.enableMorph ? "true" : "false") << ",\n";
+            ofs << "    \"realInvertCursor\": " << (sp.realInvertCursor ? "true" : "false") << ",\n";
+            ofs << "    \"breathingEffect\": " << (sp.breathingEffect ? "true" : "false") << ",\n";
+            ofs << "    \"speedColors\": " << (sp.speedColors ? "true" : "false") << ",\n";
+            ofs << "    \"slashEffect\": " << (sp.slashEffect ? "true" : "false") << ",\n";
+            ofs << "    \"sparkParticles\": " << (sp.sparkParticles ? "true" : "false") << ",\n";
+            ofs << "    \"physicsMotionBlur\": " << (sp.physicsMotionBlur ? "true" : "false") << ",\n";
+            ofs << "    \"clickPulse\": " << (sp.clickPulse ? "true" : "false") << ",\n";
+            ofs << "    \"arrowSize\": " << sp.arrowSize << ",\n";
+            ofs << "    \"glowStrength\": " << sp.glowStrength << ",\n";
+            ofs << "    \"glowWidth\": " << sp.glowWidth << ",\n";
+            ofs << "    \"trailWidth\": " << sp.trailWidth << ",\n";
+            ofs << "    \"trailDurationMs\": " << sp.trailDurationMs << ",\n";
+            ofs << "    \"trailOpacity\": " << sp.trailOpacity << ",\n";
+            ofs << "    \"morphStartSpeed\": " << sp.morphStartSpeed << ",\n";
+            ofs << "    \"morphInMs\": " << sp.morphInMs << ",\n";
+            ofs << "    \"morphOutMs\": " << sp.morphOutMs << ",\n";
+            ofs << "    \"maxTrailNodes\": " << sp.maxTrailNodes << ",\n";
+            ofs << "    \"customColor\": \"" << EscapeJsonString(sp.customColorHex) << "\",\n";
+            ofs << "    \"customAccent\": \"" << EscapeJsonString(sp.customAccentHex) << "\",\n";
+            ofs << "    \"customGlowColor2\": \"" << EscapeJsonString(sp.customGlowColor2Hex) << "\",\n";
+            ofs << "    \"customTrailColor\": \"" << EscapeJsonString(sp.customTrailHex) << "\",\n";
+            ofs << "    \"customSkinPath\": \"" << EscapeJsonString(sp.customSkinPath) << "\",\n";
+            ofs << "    \"customSkinOffsetX\": " << sp.customSkinOffsetX << ",\n";
+            ofs << "    \"customSkinOffsetY\": " << sp.customSkinOffsetY << "\n";
+            ofs << "  }\n";
+        } else {
+            ofs << "\n";
+        }
         ofs << "}\n";
         ofs.flush();
         const bool good = ofs.good();
@@ -1125,8 +1350,10 @@ void ConfigManager::UpdateConfig(const AppConfig& cfg, bool saveToDisk) {
 
 void ConfigManager::ResetToDefaults() {
     auto lang = config_.language;
+    auto saved = config_.savedProfile;
     config_ = AppConfig{};
     config_.language = std::move(lang);
+    config_.savedProfile = std::move(saved);
     ClampConfig(config_);
     Save();
     TouchWriteTime();

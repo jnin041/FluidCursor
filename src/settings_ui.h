@@ -123,6 +123,7 @@ private:
 
     bool darkMode_ = true;
     int activeTab_ = 0; // 0 = 外观预设, 1 = 手感微调, 2 = 引擎与系统
+    bool advancedMotionOpen_ = false; // Collapsible advanced tuning section on Tab 1
     int hoverIndex_ = -1;
     int activeSliderId_ = -1;
     int pressedIndex_ = -1;

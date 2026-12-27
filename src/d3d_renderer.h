@@ -71,6 +71,7 @@ public:
     // Render-thread window policy updates (zero cross-thread Win32k contention).
     // Returns true if the display affinity actually changed and requires a fresh commit.
     bool SetCaptureExclusion(bool excludeFromCapture);
+    void SetOverlaySuspended(bool suspended);
     void RefreshOverlayTopmost();
 
     // Shrink pooled DIBSection back to 256x256 (256 KB) when idle
@@ -103,6 +104,7 @@ public:
 
     // Retrieve active overlay HWNDs (for Z-order occlusion checks)
     const std::vector<HWND>& GetOverlayWindows() const { return overlayHwnds_; }
+    const std::vector<RECT>& GetLastSubmittedTiles() const { return lastSubmittedTiles_; }
 
     // Offline visual verification sheets (pure CPU SDF -> WIC PNG)
     bool RenderVerificationSheet(const std::wstring& outPngPath, const AppConfig& cfg);
@@ -135,6 +137,9 @@ private:
     std::vector<HWND> overlayHwnds_;
     std::vector<bool> overlayHasContent_;
     std::vector<bool> overlayCommittedBlank_;
+    std::vector<bool> overlayWindowShown_;
+    std::vector<RECT> lastSubmittedTiles_;
+    bool overlaySuspended_ = false;
     HDC screenDC_ = nullptr;
     HDC memDC_ = nullptr;
     HBITMAP dibBitmap_ = nullptr;
