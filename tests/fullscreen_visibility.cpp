@@ -15,6 +15,7 @@ bool CheckImpl(bool condition, const char* expression, const char* file, int lin
 #define CHECK(condition) \
     (CheckImpl(static_cast<bool>(condition), #condition, __FILE__, __LINE__) || (std::exit(1), false))
 
+using fc::IsDesktopPetProcessName;
 using fc::IsShellHostProcessName;
 using fc::IsShellUiWindowClass;
 
@@ -42,6 +43,15 @@ int main() {
     CHECK(!IsShellHostProcessName(L"Valorant.exe"));
     CHECK(!IsShellHostProcessName(L"Cyberpunk2077.exe"));
 
+    // The Bongo Cat desktop pet has a transparent full-monitor Unity window.
+    // Clicking it foregrounds that window, so it must not trigger the pause.
+    CHECK(IsDesktopPetProcessName(L"BongoCat.exe"));
+    CHECK(IsDesktopPetProcessName(L"bongocat.exe"));
+    CHECK(!IsDesktopPetProcessName(L"BongoCat.exe.bak"));
+    CHECK(!IsDesktopPetProcessName(L"BongoCat"));
+    CHECK(!IsDesktopPetProcessName(L"Valorant.exe"));
+    CHECK(!IsDesktopPetProcessName(L"Cyberpunk2077.exe"));
+
     // A real full-screen game and ordinary application windows are not
     // shell surfaces and must keep the existing pauseInFullscreen behavior.
     CHECK(!IsShellUiWindowClass(L"UnrealWindow"));
@@ -50,6 +60,6 @@ int main() {
     CHECK(!IsShellUiWindowClass(L""));
     CHECK(!IsShellUiWindowClass(L"MultitaskingViewFrameEx"));
 
-    std::puts("full-screen shell UI class exclusions passed");
+    std::puts("full-screen shell UI and desktop pet exclusions passed");
     return 0;
 }
