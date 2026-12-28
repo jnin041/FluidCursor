@@ -9,12 +9,23 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing release tag to attach artifacts to (e.g. v2.1.0)"
+        description: "Optional existing release tag to attach artifacts to (e.g. v2.5.0)"
         required: false
         default: ""
+      signing_policy:
+        description: "SignPath Windows signing policy (auto = release-signing on releases when enabled)"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - "auto"
+          - "test-signing"
+          - "release-signing"
+          - "none"
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build:
@@ -23,6 +34,42 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve SignPath signing policy
+        id: signing-config
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref }}
+          INPUT_POLICY: ${{ inputs.signing_policy }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_SIGNING_ENABLED: ${{ vars.SIGNPATH_RELEASE_SIGNING }}
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+        run: |
+          $policy = ""
+          if ($env:EVENT_NAME -eq "pull_request") {
+            $policy = ""
+          } elseif ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_POLICY -and $env:INPUT_POLICY -ne "auto") {
+            if ($env:INPUT_POLICY -ne "none") {
+              $policy = $env:INPUT_POLICY
+            }
+          } else {
+            $isRelease = $env:GITHUB_REF_NAME_VAL.StartsWith("refs/tags/v") -or ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_RELEASE_TAG)
+            if ($isRelease -and $env:RELEASE_SIGNING_ENABLED -eq "true") {
+              $policy = "release-signing"
+            }
+          }
+
+          $enabled = "false"
+          if ($policy -and $env:HAS_SIGNPATH_TOKEN -eq "true") {
+            $enabled = "true"
+          } elseif ($policy -and $env:HAS_SIGNPATH_TOKEN -ne "true") {
+            throw "SignPath signing policy '$policy' requested, but SIGNPATH_API_TOKEN secret is not configured."
+          }
+
+          "policy=$policy" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "enabled=$enabled" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "SignPath signing enabled=$enabled policy='$policy'"
 
       - name: Build FluidCursor (Release x64)
         shell: pwsh
@@ -33,6 +80,55 @@ jobs:
         shell: pwsh
         run: .\test_localization.ps1
 
+      - name: Upload unsigned FluidCursor.exe for SignPath
+        if: steps.signing-config.outputs.enabled == 'true'
+        id: upload-unsigned-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-fluidcursor-app
+          path: build/FluidCursor.exe
+          retention-days: 1
+
+      - name: Sign FluidCursor.exe with SignPath
+        if: steps.signing-config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: d0e7fb3f-7a8d-49b4-b6de-7e4f3b87cc87
+          project-slug: FluidCursor
+          signing-policy-slug: ${{ steps.signing-config.outputs.policy }}
+          artifact-configuration-slug: zip-pe-signing
+          github-artifact-id: ${{ steps.upload-unsigned-app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: build/signed-app
+
+      - name: Apply and verify signed FluidCursor.exe
+        if: steps.signing-config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ steps.signing-config.outputs.policy }}
+        run: |
+          $signed = Get-ChildItem -Path build/signed-app -Filter "FluidCursor.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) {
+            Get-ChildItem -Path build/signed-app -Recurse | Format-Table FullName, Length
+            throw "Signed FluidCursor.exe not found under build/signed-app"
+          }
+          Copy-Item -LiteralPath $signed.FullName -Destination build\FluidCursor.exe -Force
+          $sig = Get-AuthenticodeSignature -FilePath build\FluidCursor.exe
+          Write-Host "FluidCursor.exe signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Thumbprint=$($sig.SignerCertificate.Thumbprint) Timestamp=$($sig.TimeStamperCertificate.Subject)"
+          if (-not $sig.SignerCertificate) {
+            throw "FluidCursor.exe has no Authenticode signer certificate after SignPath signing."
+          }
+          if ($env:SIGNING_POLICY -eq "release-signing") {
+            if ($sig.Status -ne "Valid") {
+              throw "FluidCursor.exe release signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($sig.SignerCertificate.Subject -notmatch "SignPath Foundation") {
+              throw "Unexpected release signer subject: $($sig.SignerCertificate.Subject)"
+            }
+          }
+
       - name: Build Windows Installer (Inno Setup 6)
         shell: pwsh
         run: |
@@ -41,6 +137,55 @@ jobs:
             choco install innosetup -y --no-progress
           }
           .\build_installer.ps1 -SkipAppBuild
+
+      - name: Upload unsigned installer for SignPath
+        if: steps.signing-config.outputs.enabled == 'true'
+        id: upload-unsigned-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-fluidcursor-installer
+          path: dist/FluidCursor-win64-setup.exe
+          retention-days: 1
+
+      - name: Sign FluidCursor-win64-setup.exe with SignPath
+        if: steps.signing-config.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: d0e7fb3f-7a8d-49b4-b6de-7e4f3b87cc87
+          project-slug: FluidCursor
+          signing-policy-slug: ${{ steps.signing-config.outputs.policy }}
+          artifact-configuration-slug: zip-pe-signing
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: dist/signed-installer
+
+      - name: Apply and verify signed FluidCursor-win64-setup.exe
+        if: steps.signing-config.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ steps.signing-config.outputs.policy }}
+        run: |
+          $signed = Get-ChildItem -Path dist/signed-installer -Filter "FluidCursor-win64-setup.exe" -Recurse | Select-Object -First 1
+          if (-not $signed) {
+            Get-ChildItem -Path dist/signed-installer -Recurse | Format-Table FullName, Length
+            throw "Signed FluidCursor-win64-setup.exe not found under dist/signed-installer"
+          }
+          Copy-Item -LiteralPath $signed.FullName -Destination dist\FluidCursor-win64-setup.exe -Force
+          $sig = Get-AuthenticodeSignature -FilePath dist\FluidCursor-win64-setup.exe
+          Write-Host "FluidCursor-win64-setup.exe signature: Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject) Thumbprint=$($sig.SignerCertificate.Thumbprint) Timestamp=$($sig.TimeStamperCertificate.Subject)"
+          if (-not $sig.SignerCertificate) {
+            throw "FluidCursor-win64-setup.exe has no Authenticode signer certificate after SignPath signing."
+          }
+          if ($env:SIGNING_POLICY -eq "release-signing") {
+            if ($sig.Status -ne "Valid") {
+              throw "FluidCursor-win64-setup.exe release signature is not Valid: $($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($sig.SignerCertificate.Subject -notmatch "SignPath Foundation") {
+              throw "Unexpected release signer subject: $($sig.SignerCertificate.Subject)"
+            }
+          }
 
       - name: Package portable ZIP and compute SHA-256
         shell: pwsh
@@ -76,12 +221,13 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Publish Release asset on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) && steps.signing-config.outputs.policy != 'test-signing'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          MANUAL_TAG: ${{ inputs.release_tag }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = if ($env:MANUAL_TAG) { $env:MANUAL_TAG } else { $env:GITHUB_REF_NAME }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag dist\FluidCursor-win64-setup.exe dist\FluidCursor-win64-portable.zip dist\SHA256SUMS.txt --clobber
