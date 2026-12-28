@@ -1997,6 +1997,7 @@ private:
         bool pendingCfgSignal = false;
         ULONGLONG idleSinceMs = 0;
         bool idleTrimmed = false;
+        bool deepIdleTrimmed = false;
         int consecutiveSubmitFailures = 0;
 
         bool hasBuiltHwKey = false;
@@ -2097,7 +2098,6 @@ private:
             // UIAccess and GW_HWNDPREV topmost lifting render cleanly above #32768 popup menus.
             const bool effectiveEnabled = userEnabled_.load(std::memory_order_acquire);
 
-            const bool onVirtualDisplay = desktopAccessible && renderer.IsPointOnVirtualDisplay(curPt);
             const bool inRemoteSession = cursorGuard.IsRemoteSessionActive(tickMs);
             const bool wantAutoRemote = activeCfg.autoHardwareCursorInRemote && inRemoteSession;
             const bool wantHideCursors = activeCfg.hideSystemArrow && (activeCfg.cursorStyle != CursorStyle::Native);
@@ -2112,8 +2112,11 @@ private:
                 (activeCfg.cursorStyle != CursorStyle::Native) &&
                 (activeCfg.cursorStyle != CursorStyle::CustomSkin);
 
-            const bool effectiveExcludeFromCapture =
-                activeCfg.excludeFromCapture && !onVirtualDisplay;
+            // Always honor the user's explicit excludeFromCapture setting ("Hide cursor in screenshots").
+            // excludeFromCapture defaults to false so remote virtual displays (Apollo SudoVDA / Parsec /
+            // GameViewer) remain visible out of the box, without silently overriding explicit user opt-in
+            // on PCs that happen to have a virtual display driver (ToDesk / Sunlogin / Parsec) installed.
+            const bool effectiveExcludeFromCapture = activeCfg.excludeFromCapture;
             if (renderer.SetCaptureExclusion(effectiveExcludeFromCapture)) {
                 needFinalStaticFrame = true;
             }
@@ -2229,11 +2232,15 @@ private:
                     }
                     idleSinceMs = 0;
                     idleTrimmed = false;
+                    deepIdleTrimmed = false;
                 } else {
                     if (idleSinceMs == 0) idleSinceMs = tickMs;
                     else if (!idleTrimmed && (tickMs - idleSinceMs >= 5000)) {
-                        renderer.TrimIdleMemory();
+                        renderer.TrimIdleMemory(false);
                         idleTrimmed = true;
+                    } else if (!deepIdleTrimmed && (tickMs - idleSinceMs >= 25000)) {
+                        renderer.TrimIdleMemory(true);
+                        deepIdleTrimmed = true;
                     }
                 }
 
@@ -2316,7 +2323,9 @@ private:
             }
 
             std::shared_ptr<const BackdropSnapshot> backdropSnap;
-            if (wantBackdropInvert && showCursorShape) {
+            const bool cursorVisibleOpacity = (frameSnap.masterOpacity > 0.002f);
+            backdropSampler.SetPaused(!visible || !showCursorShape || !cursorVisibleOpacity);
+            if (wantBackdropInvert && showCursorShape && cursorVisibleOpacity) {
                 backdropSampler.UpdateHint(
                     curPt,
                     effectiveExcludeFromCapture,
@@ -2327,6 +2336,7 @@ private:
             if (!frameSnap.isIdle || needFinalStaticFrame) {
                 idleSinceMs = 0;
                 idleTrimmed = false;
+                deepIdleTrimmed = false;
                 const bool mustSubmit = frameSnap.isIdle || needFinalStaticFrame || (frameSnap.masterOpacity <= 0.002f);
                 bool submitted = renderer.RenderFrame(frameSnap, activeCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
                 if (submitted) {
@@ -2368,8 +2378,11 @@ private:
                 if (idleSinceMs == 0) {
                     idleSinceMs = tickMs;
                 } else if (!idleTrimmed && (tickMs - idleSinceMs >= 5000)) {
-                    renderer.TrimIdleMemory();
+                    renderer.TrimIdleMemory(false);
                     idleTrimmed = true;
+                } else if (!deepIdleTrimmed && activeCfg.cpuRendering && (tickMs - idleSinceMs >= 30000)) {
+                    renderer.TrimIdleMemory(true);
+                    deepIdleTrimmed = true;
                 }
 
                 DWORD timeoutMs = (cursorGuard.CurrentSlotMode() == HardwareSlotMode::CustomHardware) ? 1000u : 150u;

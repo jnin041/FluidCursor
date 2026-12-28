@@ -97,6 +97,7 @@ private:
                               const std::function<void(const wchar_t*, float, float, float, float, bool)>& drawBadge);
     void StepLivePreview(double dtSec);
     void SyncPreviewTimer();
+    void ReleasePreviewResources();
     RECT LivePreviewStageRect() const;
     friend struct SettingsLayoutTest;
     void HandleClick(const HitItem& item);

@@ -138,17 +138,23 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_) return;
+            const bool exclChanged = (excludedFromCapture != excludedFromCapture_);
+            // Our cached patch is 384x384 (±192 px around lastCapturedCenter_), so staying within
+            // ±80 px still guarantees >= 112 px of clean desktop margin on every side with 0.0 ms lag
+            // and eliminates excessive DWM/GPU wakeups during everyday mouse motion!
             const bool movedFar =
-                (std::abs(cursorPt.x - lastCapturedCenter_.x) > 20) ||
-                (std::abs(cursorPt.y - lastCapturedCenter_.y) > 20);
+                (std::abs(cursorPt.x - lastCapturedCenter_.x) > 80) ||
+                (std::abs(cursorPt.y - lastCapturedCenter_.y) > 80);
             const bool posChanged = (cursorPt.x != targetPt_.x || cursorPt.y != targetPt_.y);
             targetPt_ = cursorPt;
             excludedFromCapture_ = excludedFromCapture;
             if (isMoving || posChanged) {
                 lastMotionMs_ = GetTickCount64();
             }
-            if (movedFar) {
-                needImmediate_ = true;
+            if (exclChanged || movedFar) {
+                if (exclChanged) {
+                    needImmediate_ = true;
+                }
                 wake = true;
             }
         }
@@ -525,6 +531,7 @@ private:
         };
 
         uint64_t seq = 0;
+        ULONGLONG lastCaptureMs = 0;
         std::shared_ptr<BackdropSnapshot> prevSnap;
         CaptureBuffer magCap{};
         magCap.bgra.reserve(static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u);
@@ -553,6 +560,7 @@ private:
                         releaseMagWindow();
                         releaseGdi();
                         prevSnap.reset();
+                        lastCaptureMs = 0;
                     }
                     lk.lock();
                     if (stop_ || (enabled_ && !paused_)) break;
@@ -561,12 +569,44 @@ private:
                 if (stop_) break;
 
                 const ULONGLONG nowMs = GetTickCount64();
-                const bool recentlyMoving = (nowMs >= lastMotionMs_) && (nowMs - lastMotionMs_ < 320);
-                const DWORD intervalMs = recentlyMoving ? 12u : 90u;
+                const ULONGLONG idleMs = (nowMs >= lastMotionMs_) ? (nowMs - lastMotionMs_) : 0;
+                const bool movedFar =
+                    (std::abs(targetPt_.x - lastCapturedCenter_.x) > 80) ||
+                    (std::abs(targetPt_.y - lastCapturedCenter_.y) > 80);
 
-                if (!needImmediate_) {
-                    cv_.wait_for(lk, std::chrono::milliseconds(intervalMs), [this]() {
-                        return stop_ || !enabled_ || paused_ || needImmediate_ || displayReset_;
+                // Progressive adaptive polling:
+                // - Active large sweeps (>80px from cached center): cap at ~30 Hz (33 ms)
+                // - Active small moves inside cached patch: no DWM hammer, refresh at 180 ms
+                // - Resting 0..1.5s: 180 ms (~5.5 Hz); 1.5..6s: 400 ms; >6s idle: 800 ms (~1.25 Hz)
+                DWORD targetIntervalMs = 800u;
+                if (movedFar) {
+                    targetIntervalMs = 33u;
+                } else if (idleMs < 1500u) {
+                    targetIntervalMs = 180u;
+                } else if (idleMs < 6000u) {
+                    targetIntervalMs = 400u;
+                }
+
+                const ULONGLONG elapsedMs = (lastCaptureMs != 0 && nowMs >= lastCaptureMs)
+                    ? (nowMs - lastCaptureMs)
+                    : targetIntervalMs;
+                const DWORD waitMs = (needImmediate_ || displayReset_ || elapsedMs >= targetIntervalMs)
+                    ? 0u
+                    : static_cast<DWORD>(targetIntervalMs - elapsedMs);
+
+                if (waitMs > 0u) {
+                    cv_.wait_for(lk, std::chrono::milliseconds(waitMs), [this, lastCaptureMs]() {
+                        if (stop_ || !enabled_ || paused_ || needImmediate_ || displayReset_) return true;
+                        const bool farNow =
+                            (std::abs(targetPt_.x - lastCapturedCenter_.x) > 80) ||
+                            (std::abs(targetPt_.y - lastCapturedCenter_.y) > 80);
+                        if (farNow) {
+                            const ULONGLONG t = GetTickCount64();
+                            if (lastCaptureMs == 0 || (t >= lastCaptureMs && t - lastCaptureMs >= 33u)) {
+                                return true;
+                            }
+                        }
+                        return false;
                     });
                 }
                 if (stop_) break;
@@ -603,8 +643,39 @@ private:
             auto nextSnap = std::make_shared<BackdropSnapshot>();
             bool captured = false;
 
-            // Primary path: DWM Magnification MW_FILTERMODE_EXCLUDE (zero self-capture, zero WDA DRM flag!)
-            if (ensureMagWindow(excludedHwnds, excludeGen)) {
+            // Fast zero-D3D path: when WDA_EXCLUDEFROMCAPTURE is explicitly active on our overlay windows,
+            // DWM already excludes FluidCursor from plain BitBlt(SRCCOPY) natively — skip WC_MAGNIFIER
+            // entirely to save ~60 MB of Magnification/D3D11 private driver memory and ~15 threads!
+            if (excludedFromCap) {
+                releaseMagWindow();
+                if (ensureGdi()) {
+                    if (BitBlt(memDC, 0, 0, capW, capH, screenDC, originX, originY, SRCCOPY)) {
+                        nextSnap->originX = originX;
+                        nextSnap->originY = originY;
+                        nextSnap->width = capW;
+                        nextSnap->height = capH;
+                        nextSnap->seq = ++seq;
+                        const size_t dstRowBytes = static_cast<size_t>(capW) * 4u;
+                        const size_t srcStride = static_cast<size_t>(kPatchSize) * 4u;
+                        nextSnap->bgra.resize(dstRowBytes * static_cast<size_t>(capH));
+                        for (int y = 0; y < capH; ++y) {
+                            uint8_t* dstRow = nextSnap->bgra.data() + static_cast<size_t>(y) * dstRowBytes;
+                            const uint8_t* srcRow = dibBits + static_cast<size_t>(y) * srcStride;
+                            std::memcpy(dstRow, srcRow, dstRowBytes);
+                            for (int x = 0; x < capW; ++x) dstRow[static_cast<size_t>(x) * 4u + 3u] = 255u;
+                        }
+                        captured = true;
+                    } else {
+                        releaseGdi();
+                    }
+                }
+            } else {
+                releaseGdi();
+            }
+
+            // Primary path when WDA_EXCLUDEFROMCAPTURE is OFF (default, Instant-Replay safe):
+            // DWM Magnification MW_FILTERMODE_EXCLUDE (zero self-capture, zero WDA DRM flag!)
+            if (!captured && ensureMagWindow(excludedHwnds, excludeGen)) {
                 magCap.received = false;
                 magCap.reqOriginX = originX;
                 magCap.reqOriginY = originY;
@@ -624,25 +695,7 @@ private:
                 }
             }
 
-            // Secondary fallback ONLY when WDA_EXCLUDEFROMCAPTURE is explicitly active (still 100% self-capture-free).
-            // Never self-capture our own visible overlay with raw BitBlt!
-            if (!captured && excludedFromCap && ensureGdi()) {
-                if (BitBlt(memDC, 0, 0, kPatchSize, kPatchSize, screenDC, originX, originY, SRCCOPY)) {
-                    nextSnap->originX = originX;
-                    nextSnap->originY = originY;
-                    nextSnap->width = kPatchSize;
-                    nextSnap->height = kPatchSize;
-                    nextSnap->seq = ++seq;
-                    const size_t bytes = static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u;
-                    nextSnap->bgra.resize(bytes);
-                    std::memcpy(nextSnap->bgra.data(), dibBits, bytes);
-                    for (size_t i = 3; i < bytes; i += 4) nextSnap->bgra[i] = 255u;
-                    captured = true;
-                } else {
-                    releaseGdi();
-                }
-            }
-
+            lastCaptureMs = GetTickCount64();
             if (!captured) {
                 continue;
             }

@@ -1443,6 +1443,49 @@ void SettingsUI::DrawLivePreviewStage(
                     dstRow[o + 3] = 255u;
                 }
             }
+
+            // Analytical subpixel anti-aliased rounded-rectangle SDF alpha mask directly in PARGB pixels!
+            // Avoids GDI+'s 1-bit non-antialiased Graphics::SetClip(GraphicsPath*) corner stair-stepping
+            // and bicubic edge fringe on Light Mode backgrounds.
+            const float halfW = static_cast<float>(sw) * 0.5f;
+            const float halfH = static_cast<float>(sh) * 0.5f;
+            const float radius = std::min(Sf(12.0f), std::min(halfW, halfH) - 1.0f);
+            const float boxHalfW = halfW - 0.5f - radius;
+            const float boxHalfH = halfH - 0.5f - radius;
+            const int cornerMargin = static_cast<int>(std::ceil(radius)) + 3;
+            for (int y = 0; y < sh; ++y) {
+                const bool nearY = (y < cornerMargin || y >= sh - cornerMargin);
+                uint8_t* dstRow = static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * static_cast<size_t>(bd.Stride);
+                const float py = std::abs((static_cast<float>(y) + 0.5f) - halfH);
+                for (int x = 0; x < sw; ++x) {
+                    if (!nearY && x >= 2 && x < sw - 2) {
+                        x = sw - 3;
+                        continue;
+                    }
+                    const float px = std::abs((static_cast<float>(x) + 0.5f) - halfW);
+                    const float qx = px - boxHalfW;
+                    const float qy = py - boxHalfH;
+                    const float ox = std::max(qx, 0.0f);
+                    const float oy = std::max(qy, 0.0f);
+                    const float sd = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - radius;
+                    if (sd <= -0.75f) continue;
+                    const size_t o = static_cast<size_t>(x) * 4u;
+                    if (sd >= 0.75f) {
+                        dstRow[o + 0] = 0u;
+                        dstRow[o + 1] = 0u;
+                        dstRow[o + 2] = 0u;
+                        dstRow[o + 3] = 0u;
+                    } else {
+                        const float t = std::clamp((sd + 0.75f) / 1.5f, 0.0f, 1.0f);
+                        const float cov = 1.0f - (t * t * (3.0f - 2.0f * t));
+                        const uint32_t a = static_cast<uint32_t>(std::lround(cov * 255.0f));
+                        dstRow[o + 0] = static_cast<uint8_t>((dstRow[o + 0] * a + 127u) / 255u);
+                        dstRow[o + 1] = static_cast<uint8_t>((dstRow[o + 1] * a + 127u) / 255u);
+                        dstRow[o + 2] = static_cast<uint8_t>((dstRow[o + 2] * a + 127u) / 255u);
+                        dstRow[o + 3] = static_cast<uint8_t>(a);
+                    }
+                }
+            }
             livePreviewBmp_->UnlockBits(&bd);
         }
     }
@@ -1453,12 +1496,15 @@ void SettingsUI::DrawLivePreviewStage(
     const float fh = static_cast<float>(sh);
     const Palette pal = MakePalette(darkMode_);
 
-    Gdiplus::GraphicsPath clipP;
-    AddRoundRect(clipP, sx, sy, fw, fh, Sf(12.0f));
-    Gdiplus::GraphicsState st = g.Save();
-    g.SetClip(&clipP);
+    // 1:1 native pixel blit with ZERO bicubic edge bleeding and ZERO jagged SetClip!
     if (livePreviewBmp_) {
-        g.DrawImage(livePreviewBmp_.get(), Gdiplus::RectF(sx, sy, fw, fh));
+        const auto prevInterp = g.GetInterpolationMode();
+        const auto prevOffset = g.GetPixelOffsetMode();
+        g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeNone);
+        g.DrawImage(livePreviewBmp_.get(), static_cast<INT>(stageRect.left), static_cast<INT>(stageRect.top));
+        g.SetInterpolationMode(prevInterp);
+        g.SetPixelOffsetMode(prevOffset);
     }
     if (spec.cfg.cursorStyle == CursorStyle::Native && previewSnap_.masterOpacity > 0.02f) {
         const float sz = std::clamp(Sf(spec.cfg.arrowSize * 1.15f), Sf(18.0f), Sf(44.0f));
@@ -1473,9 +1519,8 @@ void SettingsUI::DrawLivePreviewStage(
         g.DrawLine(&crossP, hx - arm, hy, hx + arm, hy);
         g.DrawLine(&crossP, hx, hy - arm, hx, hy + arm);
     }
-    g.Restore(st);
 
-    // Subtle crisp stage border
+    // Crisp anti-aliased stage border aligned exactly with the SDF rounded mask
     Gdiplus::Pen borderPen(spec.key != 0 ? pal.accentBorder : pal.cardBorder, spec.key != 0 ? Sf(1.2f) : 1.0f);
     DrawRoundRect(g, borderPen, sx + 0.5f, sy + 0.5f, fw - 1.0f, fh - 1.0f, Sf(12.0f));
 
@@ -1483,6 +1528,20 @@ void SettingsUI::DrawLivePreviewStage(
     if (drawBadge) {
         drawBadge(spec.badge.c_str(), sx + Sf(10.0f), sy + Sf(8.0f), Sf(170.0f), Sf(20.0f), spec.key != 0);
     }
+}
+
+void SettingsUI::ReleasePreviewResources() {
+    livePreviewBmp_.reset();
+    for (auto& b : cursorPreviews_) b.reset();
+    for (auto& b : trailPreviews_) b.reset();
+    previewSplitBackdrop_.bgra.clear();
+    previewSplitBackdrop_.bgra.shrink_to_fit();
+    previewSplitBackdrop_.width = 0;
+    previewSplitBackdrop_.height = 0;
+    previewBackdropW_ = 0;
+    previewBackdropH_ = 0;
+    previewCacheKey_.clear();
+    previewLastDemoKey_ = -1;
 }
 
 void SettingsUI::EnsurePreviewBitmaps() {
@@ -1763,8 +1822,9 @@ void SettingsUI::Paint(HDC hdc, const RECT* dirtyRect) {
                 g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
                 const Palette pal = MakePalette(darkMode_);
-                Gdiplus::SolidBrush canvasBr(pal.canvasBg);
-                g.FillRectangle(&canvasBr, 0, 0, pw, ph);
+                // Use g.Clear (not FillRectangle with AntiAlias) so row y=0 and col x=0 never
+                // half-blend against uninitialized black bitmap memory (eliminates top/left 1px hairline!).
+                g.Clear(pal.canvasBg);
                 Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
                 Gdiplus::Font fMicro(&ff, Sf(10.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
                 Gdiplus::StringFormat sfLeft;
@@ -3747,6 +3807,8 @@ LRESULT SettingsUI::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, kPreviewTimerId);
             previewTimerRunning_ = false;
         }
+        ReleasePreviewResources();
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
         activeSliderId_ = -1;
         hoverIndex_ = -1;
         languagePopupOpen_ = false;

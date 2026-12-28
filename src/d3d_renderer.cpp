@@ -554,18 +554,18 @@ HWND D3DRenderer::CreateSingleOverlayWindow() {
     const BOOL excludeFromPeek = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
 
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        hwnd, HWND_TOPMOST,
+        initX, initY, 1, 1,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
     if (excludeFromCapture_) {
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
-
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(
-        hwnd, HWND_TOPMOST,
-        initX, initY, 1, 1,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
     return hwnd;
 }
 
@@ -611,18 +611,29 @@ bool D3DRenderer::InitializeOverlayWindow(HINSTANCE hInstance, bool excludeFromC
 }
 
 bool D3DRenderer::SetCaptureExclusion(bool excludeFromCapture) {
-    if (excludeFromCapture == excludeFromCapture_) return false;
-    excludeFromCapture_ = excludeFromCapture;
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
+    const DWORD desiredAff = excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE;
+    const bool stateChanged = (excludeFromCapture != excludeFromCapture_);
+    excludeFromCapture_ = excludeFromCapture;
+
+    bool anyApplied = false;
     for (HWND hwnd : overlayHwnds_) {
-        if (hwnd && IsWindow(hwnd)) {
-            SetWindowDisplayAffinity(hwnd, excludeFromCapture ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        if (!hwnd || !IsWindow(hwnd)) continue;
+        DWORD curAff = WDA_NONE;
+        const bool gotAff = (GetWindowDisplayAffinity(hwnd, &curAff) != FALSE);
+        if (stateChanged || !gotAff || curAff != desiredAff) {
+            if (SetWindowDisplayAffinity(hwnd, desiredAff) != FALSE) {
+                anyApplied = true;
+            }
         }
     }
-    staticCache_.valid = false;
-    return true;
+    if (stateChanged || anyApplied) {
+        staticCache_.valid = false;
+        return true;
+    }
+    return false;
 }
 
 void D3DRenderer::SetOverlaySuspended(bool suspended) {
@@ -653,6 +664,15 @@ void D3DRenderer::SetOverlaySuspended(bool suspended) {
                 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             overlayWindowShown_[0] = true;
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+            if (excludeFromCapture_) {
+                DWORD curAff = WDA_NONE;
+                if (!GetWindowDisplayAffinity(hwnd0, &curAff) || curAff != WDA_EXCLUDEFROMCAPTURE) {
+                    SetWindowDisplayAffinity(hwnd0, WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
         }
         staticCache_.valid = false;
     }
@@ -738,12 +758,13 @@ bool D3DRenderer::EnsureDibCapacity(int reqW, int reqH) {
     return true;
 }
 
-void D3DRenderer::TrimIdleMemory() {
-    gpu_.Trim();
+void D3DRenderer::TrimIdleMemory(bool releaseGpuDevice) {
+    gpu_.Trim(releaseGpuDevice);
     if (dibBitmap_ && (dibW_ > kBaseDibSide || dibH_ > kBaseDibSide)) {
         ReleaseDib();
         EnsureDibCapacity(kBaseDibSide, kBaseDibSide);
     }
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 }
 
 bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bool moveOnly) {
@@ -757,6 +778,12 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
         SetWindowPos(hwnd, HWND_TOPMOST, ptDst.x, ptDst.y, sz.cx, sz.cy,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         overlayWindowShown_[windowIdx] = true;
+        if (excludeFromCapture_) {
+            DWORD curAff = WDA_NONE;
+            if (!GetWindowDisplayAffinity(hwnd, &curAff) || curAff != WDA_EXCLUDEFROMCAPTURE) {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
         moveOnly = false;
     }
 

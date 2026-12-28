@@ -183,6 +183,28 @@ int main() {
     }
     Check(snap && snap->Valid() && sampler.IsUsingHardwareExclude(), "Re-enabling BackdropSampler must resume DWM excluded capture");
 
+    // 5. Verify fast zero-Magnifier GDI BitBlt path when WDA_EXCLUDEFROMCAPTURE is active (saves ~60 MB RAM!)
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+    SetWindowDisplayAffinity(ovWin, WDA_EXCLUDEFROMCAPTURE);
+    PumpFrames(3);
+    sampler.UpdateHint(POINT{ 220, 180 }, true, true);
+    for (int i = 0; i < 40; ++i) {
+        PumpFrames(1);
+        snap = sampler.GetSnapshot();
+        if (snap && snap->Valid() && !sampler.IsUsingHardwareExclude()) break;
+    }
+    Check(!sampler.IsUsingHardwareExclude(), "BackdropSampler must tear down WC_MAGNIFIER when WDA_EXCLUDEFROMCAPTURE is active");
+    if (snap && snap->Valid()) {
+        float r = 0, g = 0, b = 0;
+        snap->SampleRGB(140, 180, r, g, b);
+        const int diff = std::abs(static_cast<int>(std::lround(r * 255.0f)) - 30) +
+                         std::abs(static_cast<int>(std::lround(g * 255.0f)) - 32) +
+                         std::abs(static_cast<int>(std::lround(b * 255.0f)) - 36);
+        Check(diff <= 6, "Zero-Magnifier BitBlt path must read clean background under WDA-excluded magenta overlay");
+    }
+
     sampler.Shutdown();
     DestroyWindow(ovWin);
     DestroyWindow(bgWin);

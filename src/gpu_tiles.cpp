@@ -138,8 +138,17 @@ void GpuTiles::Disable() {
         starting_ = {};
 }
 
-void GpuTiles::Trim() {
-    if (starting_.valid() || !device_ || device_->capacity <= 256) return;
+void GpuTiles::Trim(bool releaseIdleDevice) {
+    if (starting_.valid() || !device_) return;
+    if (releaseIdleDevice) {
+        const ULONGLONG nowMs = GetTickCount64();
+        if (lastUsedMs_ == 0 || (nowMs >= lastUsedMs_ && nowMs - lastUsedMs_ >= 25000u)) {
+            device_->pending = false;
+            device_.reset();
+            return;
+        }
+    }
+    if (device_->capacity <= 256) return;
     // An idle trim never needs a late result. D3D keeps in-flight resources alive.
     device_->pending = false;
     device_->DropBuffers();
@@ -147,6 +156,7 @@ void GpuTiles::Trim() {
 
 bool GpuTiles::Submit(const TileFrame& frame, std::span<const TileWork> work) {
     if (work.empty() || work.size() > kMaxTiles || !Ready()) return false;
+    lastUsedMs_ = GetTickCount64();
     Device& d = *device_;
     if (d.pending) {
         // A previous frame was completed by the CPU. Discard its stale transfer.
