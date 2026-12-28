@@ -7,8 +7,8 @@
 
 namespace fc {
 
-inline constexpr const wchar_t* kAppVersionW = L"2.5.0";
-inline constexpr const char* kAppVersionA = "2.5.0";
+inline constexpr const wchar_t* kAppVersionW = L"2.5.1";
+inline constexpr const char* kAppVersionA = "2.5.1";
 
 // Standard upper-left pointer rest orientation (-116 deg in screen Y-down coords)
 inline constexpr float kRestAngleRad = -2.0245819f;
