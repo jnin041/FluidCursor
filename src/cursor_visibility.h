@@ -39,8 +39,10 @@ constexpr CursorVisibilityAction DecideCursorVisibility(
 // hard-occluded without shellBandOccluded.
 constexpr bool ShouldFallbackToHardwareCursor(
     bool cursorInfoOk, bool wantHideSystemCursors, bool hasCustomHardwareCursors,
-    bool shellBandOccluded, bool systemSuppressed) {
-    return cursorInfoOk && !systemSuppressed && wantHideSystemCursors &&
+    bool shellBandOccluded, bool systemSuppressed, bool selfUIAccess) {
+    // UIAccess overlays already render above shell UI with full morph / trail;
+    // never downgrade them to the trail-less hardware cursor fallback.
+    return cursorInfoOk && !systemSuppressed && !selfUIAccess && wantHideSystemCursors &&
            hasCustomHardwareCursors && shellBandOccluded;
 }
 

@@ -139,12 +139,14 @@ int main() {
     // Higher-band shell UI (Alt+Tab / Task View / Start) blocks a non-UIAccess
     // software overlay, so the custom hardware cursor slots keep our glyph visible
     // above the shell. Security/lock/screenshot occlusion never takes this path.
-    CHECK(ShouldFallbackToHardwareCursor(true, true, true, true, false));
-    CHECK(!ShouldFallbackToHardwareCursor(false, true, true, true, false));
-    CHECK(!ShouldFallbackToHardwareCursor(true, false, true, true, false));
-    CHECK(!ShouldFallbackToHardwareCursor(true, true, false, true, false));
-    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, false, false));
-    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, true, true));
+    CHECK(ShouldFallbackToHardwareCursor(true, true, true, true, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(false, true, true, true, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, false, true, true, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, false, true, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, false, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, true, true, false));
+    // UIAccess keeps the software overlay (with trail/morph) above shell UI.
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, true, false, true));
 
     std::puts("cursor visibility transitions, override retry state and fail-open cases passed");
     return 0;

@@ -1736,7 +1736,7 @@ CursorGuardState CursorGuard::Update(
     // the native arrow.
     if (ShouldFallbackToHardwareCursor(cursorInfoOk, wantHideSystemCursors,
                                        hasCustomHardwareCursors_, shellBandOccluded,
-                                       systemSuppressed)) {
+                                       systemSuppressed, selfUIAccess_)) {
         RestoreGrabCursor();
         ApplySlotMode(HardwareSlotMode::CustomHardware);
         result.shellBandOccluded = true;
