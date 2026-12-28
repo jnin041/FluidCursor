@@ -1400,7 +1400,7 @@ bool CursorGuard::IsStrictlyUnliftableWindow(
         if (!outShellBandAbove) return;
         wchar_t cls[64]{};
         std::wstring exe;
-        *outShellBandAbove =
+        *outShellBandAbove = *outShellBandAbove ||
             (GetClassNameW(hwnd, cls, 64) > 0 && IsShellUiWindowClass(cls)) ||
             (QueryProcessBaseName(hwnd, exe) && IsShellHostProcessName(exe));
     };

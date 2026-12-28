@@ -2005,6 +2005,7 @@ private:
         HardwareCursorVisualKey pendingHwKey{};
         bool hwRebuildPending = false;
         ULONGLONG hwRebuildReadyMs = 0;
+        ULONGLONG hwFallbackRetryAtMs = 0;
         bool prevPreferHardware = false;
 
         std::vector<PendingSample> localSamples;
@@ -2190,7 +2191,8 @@ private:
             // Build custom hardware cursors lazily when a higher-band shell surface
             // (Alt+Tab / Task View / Start on non-UIAccess) blocks our overlay even
             // though the user did not enable full-time hardware cursor mode.
-            if (guard.shellBandOccluded && !cursorGuard.HasCustomHardwareCursors()) {
+            if (guard.shellBandOccluded && !cursorGuard.HasCustomHardwareCursors() &&
+                tickMs >= hwFallbackRetryAtMs) {
                 const float fallbackScale = inRemoteSession
                     ? activeCfg.remoteCursorScale
                     : renderer.GetDpiScaleAt(curPt);
@@ -2207,6 +2209,9 @@ private:
                         renderer.GetOverlayWindows(),
                         activeCfg.disabledProcesses,
                         preferHardware);
+                } else {
+                    // Avoid re-baking all 16 hardware cursors every frame under GDI pressure.
+                    hwFallbackRetryAtMs = tickMs + 1000;
                 }
             }
 
