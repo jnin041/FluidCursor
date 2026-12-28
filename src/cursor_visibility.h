@@ -31,6 +31,19 @@ constexpr CursorVisibilityAction DecideCursorVisibility(
                                  : CursorVisibilityAction::RestoreAndTrail;
 }
 
+// DWM composites the hardware cursor above every Z-order band. When a strictly
+// higher-band shell surface (Alt+Tab / Task View / Start on a non-UIAccess
+// install) blocks our software overlay, installing the custom hardware slots
+// keeps the tool's cursor visible there instead of restoring the native arrow.
+// Security / lock / screenshot surfaces are intentionally excluded: they are
+// hard-occluded without shellBandOccluded.
+constexpr bool ShouldFallbackToHardwareCursor(
+    bool cursorInfoOk, bool wantHideSystemCursors, bool hasCustomHardwareCursors,
+    bool shellBandOccluded, bool systemSuppressed) {
+    return cursorInfoOk && !systemSuppressed && wantHideSystemCursors &&
+           hasCustomHardwareCursors && shellBandOccluded;
+}
+
 // Shell-owned full-screen surfaces are not full-screen applications. In
 // particular, the Windows 11 Start / Task View / Alt+Tab surfaces are hosted by
 // explorer.exe in captionless MultitaskingViewFrame / XamlExplorerHostIslandWindow

@@ -2187,6 +2187,29 @@ private:
                 activeCfg.disabledProcesses,
                 preferHardware);
 
+            // Build custom hardware cursors lazily when a higher-band shell surface
+            // (Alt+Tab / Task View / Start on non-UIAccess) blocks our overlay even
+            // though the user did not enable full-time hardware cursor mode.
+            if (guard.shellBandOccluded && !cursorGuard.HasCustomHardwareCursors()) {
+                const float fallbackScale = inRemoteSession
+                    ? activeCfg.remoteCursorScale
+                    : renderer.GetDpiScaleAt(curPt);
+                std::array<HCURSOR, CursorGuard::kSlotCount> newCursors{};
+                std::array<POINT, CursorGuard::kSlotCount> newHotspots{};
+                if (renderer.BuildCustomHardwareCursors(activeCfg, fallbackScale, newCursors, newHotspots)) {
+                    cursorGuard.SetCustomHardwareCursors(newCursors, newHotspots);
+                    guard = cursorGuard.Update(
+                        effectiveEnabled,
+                        wantHideCursors,
+                        activeCfg.pauseInFullscreen,
+                        desktopAccessible,
+                        curPt,
+                        renderer.GetOverlayWindows(),
+                        activeCfg.disabledProcesses,
+                        preferHardware);
+                }
+            }
+
             const bool visible = (guard.mode != CursorControlMode::Suspended);
             const bool showCursorShape = (guard.mode == CursorControlMode::CustomCursorAndTrail);
             const bool wantBackdropInvert =
@@ -2338,7 +2361,15 @@ private:
                 idleTrimmed = false;
                 deepIdleTrimmed = false;
                 const bool mustSubmit = frameSnap.isIdle || needFinalStaticFrame || (frameSnap.masterOpacity <= 0.002f);
-                bool submitted = renderer.RenderFrame(frameSnap, activeCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
+                // The breathing cursor aura must only paint when our cursor is actually
+                // displayed (software overlay or custom hardware cursor). During TrailOnly
+                // with an app-owned cursor (e.g. screenshot crosshair), drawing it would
+                // leave a phantom cursor on top of an app that hid/replaced its pointer.
+                AppConfig frameCfg = activeCfg;
+                if (!showCursorShape && !guard.hardwareCursorActive) {
+                    frameCfg.breathingEffect = false;
+                }
+                bool submitted = renderer.RenderFrame(frameSnap, frameCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
                 if (submitted) {
                     needFinalStaticFrame = false;
                     consecutiveSubmitFailures = 0;

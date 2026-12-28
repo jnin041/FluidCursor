@@ -19,6 +19,7 @@ using fc::CursorVisibilityAction;
 using fc::DecideCursorVisibility;
 using fc::GrabCursorOverride;
 using fc::ShouldAttemptGrabRestore;
+using fc::ShouldFallbackToHardwareCursor;
 using fc::ShouldRestoreGrabCursor;
 
 int main() {
@@ -134,6 +135,16 @@ int main() {
     shutdownAfterFailure.BeginRestore();
     shutdownAfterFailure.FinishRestore(true);
     CHECK(shutdownAfterFailure.CanReleaseForShutdown());
+
+    // Higher-band shell UI (Alt+Tab / Task View / Start) blocks a non-UIAccess
+    // software overlay, so the custom hardware cursor slots keep our glyph visible
+    // above the shell. Security/lock/screenshot occlusion never takes this path.
+    CHECK(ShouldFallbackToHardwareCursor(true, true, true, true, false));
+    CHECK(!ShouldFallbackToHardwareCursor(false, true, true, true, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, false, true, true, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, false, true, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, false, false));
+    CHECK(!ShouldFallbackToHardwareCursor(true, true, true, true, true));
 
     std::puts("cursor visibility transitions, override retry state and fail-open cases passed");
     return 0;
