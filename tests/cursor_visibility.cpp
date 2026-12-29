@@ -1,6 +1,9 @@
 // cl /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /O2 /MT tests\cursor_visibility.cpp
 #include "../src/cursor_visibility.h"
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 
 // Do not use assert here: Release builds define NDEBUG, which would compile
 // every check out and still print "passed".
@@ -21,6 +24,68 @@ using fc::GrabCursorOverride;
 using fc::ShouldAttemptGrabRestore;
 using fc::ShouldFallbackToHardwareCursor;
 using fc::ShouldRestoreGrabCursor;
+
+namespace {
+
+// The hide sequence (IsHidden -> MagShowSystemCursor(FALSE) -> OnHideSucceeded)
+// and the restore sequence (BeginRestore -> MagShowSystemCursor(TRUE) ->
+// FinishRestore) must be atomic with respect to each other. Otherwise a restore
+// that already cleared hidden_ can be overtaken by a hide and finish with
+// hidden_ == true while the last OS call showed the cursor.
+bool TestGrabOverrideSerialization() {
+    for (int iter = 0; iter < 200; ++iter) {
+        GrabCursorOverride grab;
+        grab.OnHideSucceeded();
+        std::atomic<int> lastOp{0}; // 0 = hide(FALSE), 1 = show(TRUE)
+        std::atomic<int> inside{0};
+        std::atomic<bool> overlap{false};
+        auto enter = [&]() {
+            if (inside.fetch_add(1) != 0) overlap.store(true);
+        };
+        auto leave = [&]() { inside.fetch_sub(1); };
+
+        std::thread hider([&]() {
+            for (int k = 0; k < 40; ++k) {
+                grab.HideIfNeeded([&]() {
+                    enter();
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    lastOp.store(0);
+                    leave();
+                    return true;
+                });
+                std::this_thread::yield();
+            }
+        });
+        std::thread restorer([&]() {
+            for (int k = 0; k < 40; ++k) {
+                grab.RestoreExclusive([&]() {
+                    enter();
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    lastOp.store(1);
+                    leave();
+                    return true;
+                });
+                std::this_thread::yield();
+            }
+        });
+        hider.join();
+        restorer.join();
+
+        if (overlap.load()) {
+            std::fprintf(stderr, "FAIL: hide/restore sequences overlapped (iter %d)\n", iter);
+            return false;
+        }
+        if (grab.IsHidden() != (lastOp.load() == 0)) {
+            std::fprintf(stderr, "FAIL: hidden=%d but last OS op=%d (iter %d)\n",
+                         grab.IsHidden() ? 1 : 0, lastOp.load(), iter);
+            return false;
+        }
+    }
+    std::puts("grab override hide/restore sequences are serialized");
+    return true;
+}
+
+} // namespace
 
 int main() {
     using enum CursorVisibilityAction;
@@ -149,5 +214,6 @@ int main() {
     CHECK(!ShouldFallbackToHardwareCursor(true, true, true, true, false, true));
 
     std::puts("cursor visibility transitions, override retry state and fail-open cases passed");
+    if (!TestGrabOverrideSerialization()) return 1;
     return 0;
 }
