@@ -70,6 +70,7 @@ struct CursorGuardState {
     CursorShape shape = CursorShape::Arrow;
     bool requestTopmostRefresh = false;
     bool hardwareCursorActive = false;
+    bool shellBandOccluded = false;
 };
 
 class CursorGuard {
@@ -135,8 +136,11 @@ private:
     bool TryAppCursor(HCURSOR cursor, ULONGLONG now, CursorShape& shape);
     bool IsFullscreenAppActive(HWND fg) const;
     bool IsDisabledProcessForeground(HWND fg, const std::vector<std::string>& disabledProcesses) const;
-    bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const;
-    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows, bool& outRequestTopmost, bool& outHardOccluded);
+    bool IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand,
+                                    bool* outShellBandAbove = nullptr) const;
+    bool IsPointOccludedAboveOverlays(POINT pt, const std::vector<HWND>& overlayWindows,
+                                      bool& outRequestTopmost, bool& outHardOccluded,
+                                      bool& outShellBandOccluded);
 
     using GetWindowBandFn = BOOL(WINAPI*)(HWND, PDWORD);
 
@@ -168,8 +172,13 @@ private:
     HCURSOR blankCheckCursor_ = nullptr;
     CursorShape cachedBlankSlot_ = CursorShape::Count;
     ULONGLONG blankCheckUntil_ = 0;
+    HCURSOR blankAppCheckCursor_ = nullptr;
+    ULONGLONG blankAppCheckUntil_ = 0;
+    bool cachedBlankApp_ = false;
     bool occludedState_ = false;
     bool cachedZOrderOccluded_ = false;
+    bool cachedZOrderShellBand_ = false;
+    bool cachedHitShellBand_ = false;
     HWND cachedHitRoot_ = nullptr;
     HWND lastLiftAttemptHwnd_ = nullptr;
     int liftAttemptsForHwnd_ = 0;

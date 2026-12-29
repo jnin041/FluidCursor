@@ -810,6 +810,56 @@ bool IsNonOccludingTooltip(HWND hwnd) {
            EqualsIgnoreCase(cls, L"SysShadow");
 }
 
+// Some screenshot / media apps hide the pointer with SetCursor(blank) instead of
+// ShowCursor(FALSE), so GetCursorInfo still reports CURSOR_SHOWING with a non-null
+// HCURSOR. Inspect the bitmap: a fully transparent cursor has no visible ink and
+// no inverting AND mask, and must make our overlay suspend like a hidden cursor.
+bool IsBlankCursor(HCURSOR hCur) {
+    if (!hCur) return false;
+    ICONINFO ii{};
+    if (!GetIconInfo(hCur, &ii)) return false;
+
+    bool blank = false;
+    if (ii.hbmColor) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) == sizeof(bm) &&
+            bm.bmBitsPixel == 32 && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            const size_t count = static_cast<size_t>(bm.bmWidth) * bm.bmHeight;
+            std::vector<DWORD> bits(count);
+            if (GetBitmapBits(ii.hbmColor, static_cast<LONG>(count * sizeof(DWORD)), bits.data()) ==
+                static_cast<LONG>(count * sizeof(DWORD))) {
+                blank = true;
+                for (DWORD px : bits) {
+                    if ((px >> 24) != 0) { blank = false; break; }
+                }
+            }
+        }
+    } else if (ii.hbmMask) {
+        BITMAP bm{};
+        if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) &&
+            bm.bmWidth > 0 && bm.bmHeight > 0) {
+            const size_t rowBytes = (static_cast<size_t>((bm.bmWidth + 31) / 32)) * 4;
+            const size_t planeBytes = rowBytes * bm.bmHeight;
+            std::vector<BYTE> bits(planeBytes * 2);
+            if (GetBitmapBits(ii.hbmMask, static_cast<LONG>(bits.size()), bits.data()) ==
+                static_cast<LONG>(bits.size())) {
+                blank = true;
+                // AND plane all 0xFF (fully transparent) AND XOR plane all zero.
+                for (size_t i = 0; i < planeBytes; ++i) {
+                    if (bits[i] != 0xFF || bits[i + planeBytes] != 0) {
+                        blank = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    return blank;
+}
+
 bool QueryProcessBaseName(HWND hwnd, std::wstring& outName) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
@@ -1337,21 +1387,39 @@ bool CursorGuard::IsDisabledProcessForeground(
 //  - Elevated/UIAccess topmost process when FluidCursor itself lacks matching privilege
 // NOTE: Does NOT blindly blacklist same-band ZBID_DESKTOP windows like Shell_TrayWnd (Win11 Taskbar),
 // ApplicationFrameWindow (Win11 Settings/Store/Terminal), or TopLevelWindowForOverflowXamlIsland!
-bool CursorGuard::IsStrictlyUnliftableWindow(HWND hitHwnd, HWND rootHwnd, DWORD selfBand) const {
+bool CursorGuard::IsStrictlyUnliftableWindow(
+    HWND hitHwnd, HWND rootHwnd, DWORD selfBand, bool* outShellBandAbove) const {
+    if (outShellBandAbove) *outShellBandAbove = false;
     HWND bandTarget = rootHwnd ? rootHwnd : hitHwnd;
     if (!bandTarget) return false;
+
+    // Distinguish strictly higher-band shell UI (Alt+Tab / Task View / Start)
+    // from security / lock / elevated surfaces. Only shell UI may receive the
+    // custom hardware cursor fallback.
+    auto shellSurfaceAbove = [&](HWND hwnd) {
+        if (!outShellBandAbove) return;
+        wchar_t cls[64]{};
+        std::wstring exe;
+        *outShellBandAbove = *outShellBandAbove ||
+            (GetClassNameW(hwnd, cls, 64) > 0 && IsShellUiWindowClass(cls)) ||
+            (QueryProcessBaseName(hwnd, exe) && IsShellHostProcessName(exe));
+    };
 
     // 1. Authoritative kernel Z-Order Band comparison
     bool bandVerifiedSafe = false;
     if (getWindowBand_) {
         DWORD targetBand = 0;
         if (getWindowBand_(bandTarget, &targetBand)) {
-            if (IsBandAboveSelf(targetBand, selfBand)) return true;
+            if (IsBandAboveSelf(targetBand, selfBand)) {
+                shellSurfaceAbove(bandTarget);
+                return true;
+            }
             bandVerifiedSafe = true;
         }
         if (hitHwnd && hitHwnd != bandTarget) {
             DWORD hitBand = 0;
             if (getWindowBand_(hitHwnd, &hitBand) && IsBandAboveSelf(hitBand, selfBand)) {
+                shellSurfaceAbove(hitHwnd);
                 return true;
             }
         }
@@ -1407,10 +1475,12 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
     POINT pt,
     const std::vector<HWND>& overlayWindows,
     bool& outRequestTopmost,
-    bool& outHardOccluded) {
+    bool& outHardOccluded,
+    bool& outShellBandOccluded) {
 
     outRequestTopmost = false;
     outHardOccluded = false;
+    outShellBandOccluded = false;
 
     if (!selfBandQueried_ && !overlayWindows.empty() && getWindowBand_) {
         DWORD queried = 0;
@@ -1431,11 +1501,13 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
             }
             if (hitRoot != cachedHitRoot_) {
                 cachedHitRoot_ = hitRoot;
-                cachedHitUnliftable_ = IsStrictlyUnliftableWindow(hit, hitRoot, selfOverlayBand_);
+                cachedHitUnliftable_ = IsStrictlyUnliftableWindow(
+                    hit, hitRoot, selfOverlayBand_, &cachedHitShellBand_);
                 lastZOrderPollMs_ = 0; // re-verify live Z-order immediately on top-level window transition
             }
             if (cachedHitUnliftable_) {
                 outHardOccluded = true;
+                outShellBandOccluded = cachedHitShellBand_;
                 return true;
             }
         }
@@ -1443,10 +1515,12 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
 
     const ULONGLONG nowMs = GetTickCount64();
     if (nowMs - lastZOrderPollMs_ < 64) {
+        outShellBandOccluded = cachedZOrderShellBand_;
         return cachedZOrderOccluded_;
     }
     lastZOrderPollMs_ = nowMs;
     cachedZOrderOccluded_ = false;
+    cachedZOrderShellBand_ = false;
 
     if (overlayWindows.empty()) return false;
 
@@ -1514,7 +1588,8 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
             continue;
         }
 
-        if (!IsStrictlyUnliftableWindow(w, w, selfOverlayBand_)) {
+        bool bandAboveShell = false;
+        if (!IsStrictlyUnliftableWindow(w, w, selfOverlayBand_, &bandAboveShell)) {
             // Same-band topmost popup (clicked Taskbar, TaskListThumbnailWnd, SearchHost,
             // WeChat IME, Tray Overflow, context menus): lift our overlay synchronously above it!
             wchar_t popupCls[64]{};
@@ -1558,9 +1633,11 @@ bool CursorGuard::IsPointOccludedAboveOverlays(
             }
         } else {
             outHardOccluded = true;
+            outShellBandOccluded = bandAboveShell;
         }
 
         cachedZOrderOccluded_ = true;
+        cachedZOrderShellBand_ = bandAboveShell;
         return true;
     }
 
@@ -1629,10 +1706,12 @@ CursorGuardState CursorGuard::Update(
 
     // Even when a player has hidden its pointer, check the normal overlay
     // safety conditions before retaining any transparent cursor slots.
+    bool shellBandOccluded = false;
     if (cursorInfoOk && !systemSuppressed) {
         bool requestTopmost = false;
         bool hardOccluded = false;
-        bool rawOccluded = IsPointOccludedAboveOverlays(cursorPt, overlayWindows, requestTopmost, hardOccluded);
+        bool rawOccluded = IsPointOccludedAboveOverlays(
+            cursorPt, overlayWindows, requestTopmost, hardOccluded, shellBandOccluded);
         result.requestTopmostRefresh = requestTopmost;
         if (rawOccluded != occludedState_) {
             if (hardOccluded) {
@@ -1648,6 +1727,21 @@ CursorGuardState CursorGuard::Update(
         } else {
             lastOcclusionChangeMs_ = nowMs;
         }
+        result.shellBandOccluded = shellBandOccluded;
+    }
+
+    // Strictly higher-band shell UI (e.g. Alt+Tab / Task View / Start on a non-UIAccess
+    // install) cannot be covered by our layered overlay, but DWM draws the hardware
+    // cursor above every band. Keep our custom cursor visible there without exposing
+    // the native arrow.
+    if (ShouldFallbackToHardwareCursor(cursorInfoOk, wantHideSystemCursors,
+                                       hasCustomHardwareCursors_, shellBandOccluded,
+                                       systemSuppressed, selfUIAccess_)) {
+        RestoreGrabCursor();
+        ApplySlotMode(HardwareSlotMode::CustomHardware);
+        result.shellBandOccluded = true;
+        result.hardwareCursorActive = (slotMode_ == HardwareSlotMode::CustomHardware);
+        return result;
     }
 
     if (wantCustomHw) {
@@ -1710,6 +1804,20 @@ CursorGuardState CursorGuard::Update(
     CursorShape detected = CursorShape::Arrow;
     const bool standard = DetectShapeFromHandle(ci.hCursor, detected);
     const bool transparentClone = !standard && MatchTransparentSlotClone(ci.hCursor, nowMs, detected);
+    // A blank application-owned cursor means the app hid the pointer with
+    // SetCursor(blank) rather than ShowCursor(FALSE). Follow that hide instead
+    // of drawing our own cursor on top of a screenshot or player overlay.
+    if (!standard && !transparentClone) {
+        if (ci.hCursor != blankAppCheckCursor_ || nowMs >= blankAppCheckUntil_) {
+            blankAppCheckCursor_ = ci.hCursor;
+            blankAppCheckUntil_ = nowMs + 1000;
+            cachedBlankApp_ = IsBlankCursor(ci.hCursor);
+        }
+        if (cachedBlankApp_) {
+            RestoreGrabCursor();
+            return result;
+        }
+    }
     const bool appShape = !standard && !transparentClone && TryAppCursor(ci.hCursor, nowMs, detected);
     if (appShape) {
         lastAppCursorMs_ = nowMs;
