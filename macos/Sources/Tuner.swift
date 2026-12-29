@@ -61,10 +61,12 @@ final class TunerWindowController: NSObject, NSWindowDelegate {
                   get: { Double($0.trailOpacity * 100) }, set: { $0.trailOpacity = clampf(Float($1 / 100.0), 0.05, 1.0) }),
         SliderRow(key: "maxTrailNodes", title: "轨迹精度节点", min: 12, max: 128, step: 4, unit: "", decimals: 0, affectsPreset: true,
                   get: { Double($0.maxTrailNodes) }, set: { $0.maxTrailNodes = Int($1.rounded()) }),
-        SliderRow(key: "morphStartSpeed", title: "变形起步速度", min: 40, max: 800, step: 10, unit: " pt/s", decimals: 0, affectsPreset: true,
+        SliderRow(key: "morphStartSpeed", title: "变形起步速度", min: 40, max: 1200, step: 10, unit: " pt/s", decimals: 0, affectsPreset: true,
                   get: { Double($0.morphStartSpeed) }, set: {
                       $0.morphStartSpeed = Float($1.rounded())
-                      $0.morphFullSpeed = Swift.max($0.morphStartSpeed + 480, 920)
+                      if $0.morphFullSpeed < $0.morphStartSpeed + 120 {
+                          $0.morphFullSpeed = $0.morphStartSpeed + 120
+                      }
                   }),
         SliderRow(key: "morphInMs", title: "融化过渡时长", min: 15, max: 200, step: 5, unit: " ms", decimals: 0, affectsPreset: true,
                   get: { Double($0.morphInMs) }, set: { $0.morphInMs = Float($1.rounded()) }),
@@ -621,7 +623,12 @@ final class TunerWindowController: NSObject, NSWindowDelegate {
         next.clampAll()
         draft = next
         valueLabels[key]?.stringValue = formatRow(row, row.get(next))
-        core.applyLive(next)
+        let evType = NSApp.currentEvent?.type
+        if evType == .leftMouseDragged {
+            core.applyLive(next)
+        } else {
+            core.saveConfig(next)
+        }
     }
 
     @objc private func launchAtLoginChanged(_ sender: NSButton) {
@@ -663,6 +670,9 @@ final class TunerWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let core = core {
+            core.saveConfig(core.config)
+        }
         window = nil
     }
 }

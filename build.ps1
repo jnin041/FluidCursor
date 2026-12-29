@@ -75,7 +75,7 @@ $localeResources = Get-ChildItem (Join-Path $ProjectRoot "locales") -File -Filte
         if ($_.BaseName -notmatch '^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$' -or $_.BaseName.Length -gt 35) {
             throw "Invalid locale filename: $($_.Name)"
         }
-        'LOCALE_{0} FC_LOCALE "locales\\{1}"' -f $_.BaseName.Replace("-", "_"), $_.Name
+        'LOCALE_{0} FC_LOCALE "..\\locales\\{1}"' -f $_.BaseName.Replace("-", "_"), $_.Name
     }
 (@($rcHeader) + $localeResources) | Set-Content -Path (Join-Path $BuildDir "locales.rc") -Encoding ASCII
 

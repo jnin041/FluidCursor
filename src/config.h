@@ -52,6 +52,54 @@ enum class InvertMode : int {
     BW    = 2      // High-contrast monochrome black/white adaptive inversion (area-averaged luminance)
 };
 
+enum class CapsLockPos : int {
+    BottomCenter = 0, // Bottom-center of active cursor monitor work area
+    Corner       = 1, // Bottom-right corner of active cursor monitor work area
+    Cursor       = 2  // Follow near mouse cursor
+};
+
+enum class ParamId : int {
+    ArrowSize = 0,
+    GlowWidth,
+    TrailWidth,
+    TrailDurationMs,
+    TrailOpacityPct,
+    MaxTrailNodes,
+    MorphStartSpeed,
+    MorphFullSpeed,
+    MorphInMs,
+    MorphOutMs,
+    AutoHideDelaySec,
+    RemoteCursorScalePct,
+    CustomSkinOffsetX,
+    CustomSkinOffsetY,
+    Count
+};
+
+struct ParamRange {
+    float minVal;
+    float maxVal;
+    float sliderMaxVal;
+    float step;
+};
+
+constexpr ParamRange kParamRanges[static_cast<int>(ParamId::Count)] = {
+    {  12.0f,   56.0f,   56.0f,  1.0f }, // ArrowSize (px)
+    {  30.0f,  300.0f,  300.0f, 10.0f }, // GlowWidth (%)
+    {   3.0f,   32.0f,   32.0f,  0.5f }, // TrailWidth (px)
+    {  60.0f,  600.0f,  600.0f,  5.0f }, // TrailDurationMs (ms)
+    {   5.0f,  100.0f,  100.0f,  1.0f }, // TrailOpacityPct (%)
+    {  12.0f,  128.0f,  128.0f,  4.0f }, // MaxTrailNodes
+    {  40.0f, 1200.0f, 1200.0f, 10.0f }, // MorphStartSpeed (px/s)
+    { 160.0f, 4000.0f, 2400.0f, 20.0f }, // MorphFullSpeed (px/s)
+    {  15.0f,  300.0f,  300.0f,  5.0f }, // MorphInMs (ms)
+    {  30.0f,  500.0f,  500.0f,  5.0f }, // MorphOutMs (ms)
+    {   0.0f,  300.0f,   60.0f,  1.0f }, // AutoHideDelaySec (s)
+    {  20.0f,  250.0f,  250.0f,  5.0f }, // RemoteCursorScalePct (%)
+    { -60.0f,   60.0f,   60.0f,  1.0f }, // CustomSkinOffsetX (px)
+    { -60.0f,   60.0f,   60.0f,  1.0f }  // CustomSkinOffsetY (px)
+};
+
 struct ColorRGBA {
     float r = 1.0f;
     float g = 1.0f;
@@ -72,6 +120,7 @@ struct ThemeColors {
 
 struct SavedProfile {
     bool valid = false;
+    ThemePreset basePreset = ThemePreset::Invert;
     CursorStyle cursorStyle = CursorStyle::Skydive;
     TrailStyle trailStyle = TrailStyle::Minimal;
     MorphAnimStyle morphAnimation = MorphAnimStyle::Spin;
@@ -86,20 +135,23 @@ struct SavedProfile {
     bool sparkParticles = false;
     bool physicsMotionBlur = false;
     bool clickPulse = true;
+    bool shakeToLocate = false;
     float arrowSize = 22.0f;
+    float arrowOpacity = 0.94f;
     float glowStrength = 0.14f;
     float glowWidth = 1.0f;
     float trailWidth = 16.0f;
     float trailDurationMs = 145.0f;
     float trailOpacity = 0.46f;
     float morphStartSpeed = 260.0f;
+    float morphFullSpeed = 1050.0f;
     float morphInMs = 70.0f;
     float morphOutMs = 125.0f;
     int maxTrailNodes = 48;
-    std::string customColorHex = "#1E222B";
+    std::string customColorHex = "#2E3645";
     std::string customAccentHex = "#FFFFFF";
     std::string customGlowColor2Hex = "";
-    std::string customTrailHex = "#3D4454";
+    std::string customTrailHex = "#EBF2FF";
     std::string customSkinPath = "";
     float customSkinOffsetX = 0.0f;
     float customSkinOffsetY = 0.0f;
@@ -108,6 +160,7 @@ struct SavedProfile {
 struct AppConfig {
     std::string language = "auto";
     ThemePreset preset = ThemePreset::Invert;
+    ThemePreset basePreset = ThemePreset::Invert; // Visual styling source preserved across single-field edits
     CursorStyle cursorStyle = CursorStyle::Skydive;
     TrailStyle trailStyle = TrailStyle::Minimal;
     MorphAnimStyle morphAnimation = MorphAnimStyle::Spin;
@@ -150,6 +203,8 @@ struct AppConfig {
     std::string toggleHotkey = "Ctrl+Alt+M";
     std::string settingsHotkey = "Ctrl+Alt+S";
     bool hideTrayIcon = false;        // Hide taskbar tray icon (reopen settings via hotkey or re-launching exe)
+    bool capsLockIndicator = false;   // Optional floating CapsLock ON indicator pill (click to turn off)
+    CapsLockPos capsLockIndicatorPos = CapsLockPos::BottomCenter;
     float glowStrength = 0.14f;
     float glowWidth = 1.0f;           // Outer glow / halo thickness multiplier [0.30..3.00]
     bool sparkParticles = false;      // Emit short-lived sparks behind fast pointer movement
@@ -157,11 +212,11 @@ struct AppConfig {
     int maxTrailNodes = 48;           // 12..128 spline nodes (higher = zero segmentation on fast wide arcs)
     std::vector<std::string> disabledProcesses; // Foreground process names where FluidCursor pauses automatically
 
-    // Explicit HEX colors (synchronized transparently by ApplyPreset; edited directly in Custom mode)
-    std::string customColorHex = "#1E222B";
+    // Explicit HEX colors (synchronized transparently by ApplyPreset; edited directly without visual jumps)
+    std::string customColorHex = "#2E3645";
     std::string customAccentHex = "#FFFFFF";
     std::string customGlowColor2Hex = "";
-    std::string customTrailHex = "#3D4454";
+    std::string customTrailHex = "#EBF2FF";
 
     // Optional path to user-imported .cur / .ani / .png cursor skin or folder (active when cursorStyle == CustomSkin)
     std::string customSkinPath = "";
@@ -176,6 +231,7 @@ struct AppConfig {
     void ApplyPreset(ThemePreset p);
     ThemePreset DetectMatchingPreset() const;
     void SyncPresetFromValues();
+    std::wstring FormatActivePresetLabel() const;
     void SaveCurrentToProfile();
     bool ApplySavedProfile();
     void ClearSavedProfile();
@@ -186,21 +242,24 @@ public:
     explicit ConfigManager(const std::wstring& path);
 
     bool Load();
-    bool Save() const;
-    // Returns true if file timestamp changed and config was reloaded
+    bool Save(bool forceOverwrite = false) const;
+    bool EnsureFileExistsForOpen();
+    // Returns true if file timestamp changed and valid config was reloaded
     bool PollHotReload();
 
     const AppConfig& Get() const { return config_; }
     AppConfig& Mutable() { return config_; }
     const std::wstring& Path() const { return path_; }
+    bool IsAutoSavePaused() const { return autoSavePaused_; }
+    bool LastSaveFailed() const { return lastSaveFailed_; }
 
-    void SetPreset(ThemePreset preset);
-    void SetCursorStyle(CursorStyle style);
-    void SetTrailStyle(TrailStyle style);
-    void SetMorphAnimation(MorphAnimStyle style);
-    void SetAutoHideDelaySec(float sec);
-    void UpdateConfig(const AppConfig& cfg, bool saveToDisk);
-    void ResetToDefaults();
+    bool SetPreset(ThemePreset preset);
+    bool SetCursorStyle(CursorStyle style);
+    bool SetTrailStyle(TrailStyle style);
+    bool SetMorphAnimation(MorphAnimStyle style);
+    bool SetAutoHideDelaySec(float sec);
+    bool UpdateConfig(const AppConfig& cfg, bool saveToDisk, bool forceOverwrite = false);
+    bool ResetToDefaults();
 
     static std::wstring GetAppDataDirectory();
     static std::wstring ResolveConfigPath(const std::wstring& exeDir);
@@ -208,15 +267,26 @@ public:
     static COLORREF ParseHexToColorRef(const std::string& hex, COLORREF fallback);
     static std::string ColorRefToHex(COLORREF color);
     static bool ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT& outVk);
+    static std::string VkToHotkeyName(UINT vk);
 
 private:
     void TouchWriteTime();
 
     mutable std::wstring path_;
     AppConfig config_;
+    std::vector<std::pair<std::string, std::string>> unknownTopFields_;
     FILETIME lastWriteTime_{};
     bool hasWriteTime_ = false;
+    mutable bool autoSavePaused_ = false;
+    mutable bool lastSaveFailed_ = false;
+    int hotReloadFailCount_ = 0;
+    FILETIME failedWriteTime_{};
+    bool hasFailedWriteTime_ = false;
 };
+
+const wchar_t* CapsLockPosDisplayName(CapsLockPos pos);
+std::string CapsLockPosKeyName(CapsLockPos pos);
+CapsLockPos ParseCapsLockPosKey(const std::string& key);
 
 const wchar_t* PresetDisplayName(ThemePreset preset);
 const wchar_t* PresetShortSubtitle(ThemePreset preset);

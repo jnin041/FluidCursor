@@ -5,7 +5,11 @@
 
 #include <cwctype>
 #include <filesystem>
+#include <ole2.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <exdisp.h>
+#include <shldisp.h>
 #include <shlobj.h>
 #include <string>
 #include <vector>
@@ -279,6 +283,24 @@ bool UIAccessInstaller::IsProcessElevated() {
     return isElev;
 }
 
+bool UIAccessInstaller::IsUacLuaEnabled() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+            0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return true; // Assume enabled if policy key is unreadable
+    }
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    LONG r = RegQueryValueExW(hKey, L"EnableLUA", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz);
+    RegCloseKey(hKey);
+    if (r == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return true;
+}
+
 bool UIAccessInstaller::IsPathInProgramFiles(const std::wstring& path) {
     if (path.empty()) return false;
     wchar_t pfBuf[MAX_PATH]{};
@@ -325,9 +347,8 @@ bool UIAccessInstaller::IsInstalledBySetup(const std::wstring& exeDir) {
 }
 
 bool UIAccessInstaller::LaunchNonElevatedViaExplorer(const std::wstring& exePath, bool openSettings) {
-    // Drop a one-shot temp flag when requesting Settings on launch, then invoke explorer.exe
-    // so the interactive non-elevated Windows Shell launches the signed Program Files binary through
-    // Appinfo and Windows genuinely grants TokenUIAccess = 1!
+    // Drop a one-shot temp flag when requesting Settings on launch, then invoke the interactive
+    // non-elevated Windows Shell so Appinfo genuinely grants TokenUIAccess = 1!
     if (openSettings) {
         wchar_t tempDir[MAX_PATH]{};
         if (GetTempPathW(MAX_PATH, tempDir) > 0) {
@@ -336,6 +357,73 @@ bool UIAccessInstaller::LaunchNonElevatedViaExplorer(const std::wstring& exePath
             if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
         }
     }
+
+    // Tier 1: Direct COM handoff via SWC_DESKTOP IShellDispatch2::ShellExecute (most reliable from elevated installers,
+    // including Windows 11 26H2 where direct explorer.exe child spawns may not always bridge cleanly).
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool didCoInit = SUCCEEDED(hrCo);
+    bool launched = false;
+    if (didCoInit || hrCo == RPC_E_CHANGED_MODE) {
+        IShellWindows* psw = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&psw))) && psw) {
+            VARIANT vEmpty{};
+            VariantInit(&vEmpty);
+            long hwndDesk = 0;
+            IDispatch* pDisp = nullptr;
+            if (SUCCEEDED(psw->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &hwndDesk, SWFO_NEEDDISPATCH, &pDisp)) && pDisp) {
+                IServiceProvider* psp = nullptr;
+                if (SUCCEEDED(pDisp->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
+                    IShellBrowser* psb = nullptr;
+                    if (SUCCEEDED(psp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&psb))) && psb) {
+                        IShellView* psv = nullptr;
+                        if (SUCCEEDED(psb->QueryActiveShellView(&psv)) && psv) {
+                            IDispatch* pBg = nullptr;
+                            if (SUCCEEDED(psv->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&pBg))) && pBg) {
+                                IShellFolderViewDual* psfv = nullptr;
+                                if (SUCCEEDED(pBg->QueryInterface(IID_PPV_ARGS(&psfv))) && psfv) {
+                                    IDispatch* pApp = nullptr;
+                                    if (SUCCEEDED(psfv->get_Application(&pApp)) && pApp) {
+                                        IShellDispatch2* psd = nullptr;
+                                        if (SUCCEEDED(pApp->QueryInterface(IID_PPV_ARGS(&psd))) && psd) {
+                                            BSTR bFile = SysAllocString(exePath.c_str());
+                                            BSTR bDir = SysAllocString(DirOfPath(exePath).c_str());
+                                            BSTR bOp = SysAllocString(L"open");
+                                            VARIANT vArgs{}, vDir{}, vOp{}, vShow{};
+                                            VariantInit(&vArgs);
+                                            VariantInit(&vDir);
+                                            VariantInit(&vOp);
+                                            VariantInit(&vShow);
+                                            vDir.vt = VT_BSTR; vDir.bstrVal = bDir;
+                                            vOp.vt = VT_BSTR; vOp.bstrVal = bOp;
+                                            vShow.vt = VT_I4; vShow.lVal = SW_SHOWNORMAL;
+                                            if (bFile && SUCCEEDED(psd->ShellExecute(bFile, vArgs, vDir, vOp, vShow))) {
+                                                launched = true;
+                                            }
+                                            if (bFile) SysFreeString(bFile);
+                                            if (bDir) SysFreeString(bDir);
+                                            if (bOp) SysFreeString(bOp);
+                                            psd->Release();
+                                        }
+                                        pApp->Release();
+                                    }
+                                    psfv->Release();
+                                }
+                                pBg->Release();
+                            }
+                            psv->Release();
+                        }
+                        psb->Release();
+                    }
+                    psp->Release();
+                }
+                pDisp->Release();
+            }
+            psw->Release();
+        }
+        if (didCoInit) CoUninitialize();
+    }
+    if (launched) return true;
+
     std::wstring quoted = L"\"" + exePath + L"\"";
     HINSTANCE res = ShellExecuteW(nullptr, L"open", L"explorer.exe", quoted.c_str(),
                                   DirOfPath(exePath).c_str(), SW_SHOWNORMAL);
@@ -619,6 +707,17 @@ int UIAccessInstaller::RunElevatedInstall(const std::wstring& sourceExePath, DWO
                            reinterpret_cast<const BYTE*>(val.c_str()),
                            static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
             RegCloseKey(hKey);
+        }
+    }
+
+    // Drop a one-shot verification marker so the newly launched process immediately reports
+    // if Windows refused TokenUIAccess (e.g. EnableLUA = 0 or elevated/Admin-mode launch).
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+            std::wstring expectFlag = std::wstring(tempDir) + L"FluidCursor_expect_uiaccess.flag";
+            HANDLE hf = CreateFileW(expectFlag.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
         }
     }
 

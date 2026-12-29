@@ -116,6 +116,158 @@ int main() {
         CHECK(outOfRange.customSkinOffsetX == 60.0f);
         CHECK(outOfRange.customSkinOffsetY == -60.0f);
 
+        // 2b. Review Bug 1: Truncated/broken JSON must NOT wipe active config or savedProfile,
+        // pauses auto-save, and EnsureFileExistsForOpen() must NOT clobber the user's broken file!
+        {
+            fc::ConfigManager brokenMgr(portableResolved);
+            CHECK(brokenMgr.Load());
+            CHECK(brokenMgr.Get().savedProfile.valid);
+            const auto prevCursor = brokenMgr.Get().cursorStyle;
+            const auto prevSavedCursor = brokenMgr.Get().savedProfile.cursorStyle;
+
+            const std::string brokenJson = "{\"arrowSize\": 45, \"language\": \"";
+            {
+                std::ofstream ofs(portableResolved, std::ios::binary | std::ios::trunc);
+                ofs.write(brokenJson.data(), static_cast<std::streamsize>(brokenJson.size()));
+            }
+            CHECK(!brokenMgr.Load());
+            CHECK(brokenMgr.IsAutoSavePaused());
+            CHECK(brokenMgr.Get().cursorStyle == prevCursor);
+            CHECK(brokenMgr.Get().savedProfile.valid);
+            CHECK(brokenMgr.Get().savedProfile.cursorStyle == prevSavedCursor);
+
+            // Auto-save paused: normal Save() refuses to clobber broken config.json
+            CHECK(!brokenMgr.Save(false));
+            // EnsureFileExistsForOpen() MUST NOT overwrite an existing broken file!
+            CHECK(brokenMgr.EnsureFileExistsForOpen());
+            {
+                std::ifstream ifs(portableResolved, std::ios::binary);
+                std::string onDisk((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                CHECK(onDisk == brokenJson);
+            }
+
+            // Explicit forceOverwrite recovers cleanly and resumes auto-save
+            CHECK(brokenMgr.Save(true));
+            CHECK(!brokenMgr.IsAutoSavePaused());
+        }
+
+        // 2c. Review Bug 1b: Unknown top-level JSON fields survive Load -> Save -> Load round-trip,
+        // and partial valid JSON produces identical defaults on cold-start vs hot-reload.
+        {
+            const std::string withUnknown =
+                "{\n"
+                "  \"arrowSize\": 28,\n"
+                "  \"capsLockIndicator\": true,\n"
+                "  \"capsLockIndicatorPos\": \"cursor\",\n"
+                "  \"userNote\": {\"nested\": [1, 2, \"keep\"], \"ok\": true}\n"
+                "}\n";
+            {
+                std::ofstream ofs(portableResolved, std::ios::binary | std::ios::trunc);
+                ofs.write(withUnknown.data(), static_cast<std::streamsize>(withUnknown.size()));
+            }
+            fc::ConfigManager coldMgr(portableResolved);
+            CHECK(coldMgr.Load());
+            CHECK(std::abs(coldMgr.Get().arrowSize - 28.0f) < 0.01f);
+            CHECK(coldMgr.Get().capsLockIndicator);
+            CHECK(coldMgr.Get().capsLockIndicatorPos == fc::CapsLockPos::Cursor);
+
+            // Hot-reload from a previously customized state with the same partial JSON gives identical defaults
+            fc::ConfigManager hotMgr(portableResolved);
+            fc::AppConfig customized{};
+            customized.cursorStyle = fc::CursorStyle::Lightning;
+            customized.rainbowCursor = true;
+            customized.morphFullSpeed = 2400.0f;
+            hotMgr.Mutable() = customized;
+            CHECK(hotMgr.Load());
+            CHECK(hotMgr.Get().cursorStyle == coldMgr.Get().cursorStyle);
+            CHECK(hotMgr.Get().rainbowCursor == coldMgr.Get().rainbowCursor);
+            CHECK(std::abs(hotMgr.Get().morphFullSpeed - coldMgr.Get().morphFullSpeed) < 0.01f);
+
+            // Save & verify unknown field is preserved verbatim
+            fc::AppConfig edited = coldMgr.Get();
+            edited.arrowSize = 30.0f;
+            CHECK(coldMgr.UpdateConfig(edited, true));
+            {
+                std::ifstream ifs(portableResolved, std::ios::binary);
+                std::string savedText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                CHECK(savedText.find("\"userNote\"") != std::string::npos);
+                CHECK(savedText.find("\"nested\"") != std::string::npos);
+            }
+            fc::ConfigManager reloadMgr(portableResolved);
+            CHECK(reloadMgr.Load());
+            CHECK(std::abs(reloadMgr.Get().arrowSize - 30.0f) < 0.01f);
+            CHECK(reloadMgr.Get().capsLockIndicator);
+            CHECK(reloadMgr.Get().capsLockIndicatorPos == fc::CapsLockPos::Cursor);
+        }
+
+        // 2d. Review Bug 2: Single-parameter edit on Invert default must NOT jump ResolveTheme() colors!
+        {
+            fc::AppConfig base{};
+            CHECK(base.preset == fc::ThemePreset::Invert);
+            CHECK(base.basePreset == fc::ThemePreset::Invert);
+            const fc::ThemeColors before = base.ResolveTheme();
+
+            fc::AppConfig edited = base;
+            edited.arrowSize = 23.0f;
+            edited.SyncPresetFromValues();
+            CHECK(edited.preset == fc::ThemePreset::Custom);
+            CHECK(edited.basePreset == fc::ThemePreset::Invert);
+            const fc::ThemeColors after = edited.ResolveTheme();
+            CHECK(std::abs(before.arrowFill.r - after.arrowFill.r) < 0.0001f);
+            CHECK(std::abs(before.arrowFill.g - after.arrowFill.g) < 0.0001f);
+            CHECK(std::abs(before.arrowFill.b - after.arrowFill.b) < 0.0001f);
+            CHECK(std::abs(before.trailCore.r - after.trailCore.r) < 0.0001f);
+            CHECK(std::abs(before.trailCore.g - after.trailCore.g) < 0.0001f);
+            CHECK(std::abs(before.trailCore.b - after.trailCore.b) < 0.0001f);
+            CHECK(std::abs(before.trailEdge.r - after.trailEdge.r) < 0.0001f);
+            CHECK(std::abs(before.trailAlphaScale - after.trailAlphaScale) < 0.0001f);
+            CHECK(std::abs(before.glowBoost - after.glowBoost) < 0.0001f);
+        }
+
+        // 2e. Review Bug 3: SavedProfile & ApplyPreset cover full visual/motion fields including morphFullSpeed, arrowOpacity, shakeToLocate
+        {
+            fc::AppConfig c{};
+            c.morphFullSpeed = 1650.0f;
+            c.arrowOpacity = 0.72f;
+            c.shakeToLocate = true;
+            c.glowWidth = 1.8f;
+            c.customGlowColor2Hex = "#AA55FF";
+            c.SaveCurrentToProfile();
+            CHECK(c.savedProfile.valid);
+            CHECK(std::abs(c.savedProfile.morphFullSpeed - 1650.0f) < 0.01f);
+            CHECK(std::abs(c.savedProfile.arrowOpacity - 0.72f) < 0.001f);
+            CHECK(c.savedProfile.shakeToLocate);
+
+            // ApplyPreset must reset morphFullSpeed back to preset value (1050)
+            c.ApplyPreset(fc::ThemePreset::Invert);
+            CHECK(std::abs(c.morphFullSpeed - 1050.0f) < 0.01f);
+            CHECK(c.ApplySavedProfile());
+            CHECK(std::abs(c.morphFullSpeed - 1650.0f) < 0.01f);
+            CHECK(std::abs(c.arrowOpacity - 0.72f) < 0.001f);
+            CHECK(c.shakeToLocate);
+            CHECK(c.customGlowColor2Hex == "#AA55FF");
+        }
+
+        // 2f. Review Phase 2: Shared strict hotkey table (accepts Space/Home/Delete/F9, rejects Crtl+M / bare M / Ctrl++M / Ctrl+A+B)
+        {
+            UINT mods = 0, vk = 0;
+            CHECK(fc::ConfigManager::ParseHotkeySpec("Ctrl+Space", mods, vk) && mods == (MOD_CONTROL | MOD_NOREPEAT) && vk == VK_SPACE);
+            CHECK(fc::ConfigManager::ParseHotkeySpec("Alt+Home", mods, vk) && mods == (MOD_ALT | MOD_NOREPEAT) && vk == VK_HOME);
+            CHECK(fc::ConfigManager::ParseHotkeySpec("Ctrl+Shift+Delete", mods, vk) && mods == (MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT) && vk == VK_DELETE);
+            CHECK(fc::ConfigManager::ParseHotkeySpec("F9", mods, vk) && mods == MOD_NOREPEAT && vk == VK_F9);
+            CHECK(fc::ConfigManager::VkToHotkeyName(VK_SPACE) == "Space");
+            CHECK(fc::ConfigManager::VkToHotkeyName(VK_HOME) == "Home");
+            CHECK(fc::ConfigManager::VkToHotkeyName(VK_DELETE) == "Delete");
+            CHECK(fc::ConfigManager::VkToHotkeyName(VK_OEM_3) == "`");
+
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("Crtl+M", mods, vk));
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("M", mods, vk));
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("Ctrl++M", mods, vk));
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("Ctrl+A+B", mods, vk));
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("Ctrl+", mods, vk));
+            CHECK(!fc::ConfigManager::ParseHotkeySpec("", mods, vk));
+        }
+
         fs::remove_all(tmpDir, ec);
     }
 

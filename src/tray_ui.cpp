@@ -205,14 +205,14 @@ bool TrayUI::Initialize(HWND hostHwnd, bool visible) {
     return true;
 }
 
-void TrayUI::SetVisible(bool visible, bool enabled, ThemePreset preset) {
+void TrayUI::SetVisible(bool visible, bool enabled, const AppConfig& cfg) {
     if (!hostHwnd_) return;
     if (visible && !added_) {
         nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid_.hIcon = icon_;
         added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
         if (added_) {
-            UpdateTooltip(enabled, preset);
+            UpdateTooltip(enabled, cfg);
         }
     } else if (!visible && added_) {
         Shell_NotifyIconW(NIM_DELETE, &nid_);
@@ -232,10 +232,10 @@ void TrayUI::Shutdown() {
     hostHwnd_ = nullptr;
 }
 
-void TrayUI::UpdateTooltip(bool enabled, ThemePreset preset) {
+void TrayUI::UpdateTooltip(bool enabled, const AppConfig& cfg) {
     if (!added_) return;
     std::wstring tip = std::wstring(L"FluidCursor v") + kAppVersionW + L" - ";
-    tip += enabled ? PresetDisplayName(preset) : fc::i18n::Tr(L"Paused");
+    tip += enabled ? cfg.FormatActivePresetLabel() : fc::i18n::Tr(L"Paused");
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     nid_.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
@@ -251,10 +251,30 @@ void TrayUI::ShowContextMenu(
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, fc::i18n::Tr(L"Open Settings...\tCtrl+Alt+S"));
+    auto narrowToWide = [](const std::string& s) {
+        if (s.empty()) return std::wstring{};
+        int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (len <= 1) return std::wstring{};
+        std::wstring out(static_cast<size_t>(len - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), len);
+        return out;
+    };
+    auto withAccel = [&](const wchar_t* label, const std::string& hotkeySpec) {
+        std::wstring out(label);
+        UINT m = 0, vk = 0;
+        if (cfg.enableHotkeys && ConfigManager::ParseHotkeySpec(hotkeySpec, m, vk)) {
+            out += L"\t";
+            out += narrowToWide(hotkeySpec);
+        }
+        return out;
+    };
+
+    const std::wstring openLbl = withAccel(fc::i18n::Tr(L"Open Settings..."), cfg.settingsHotkey);
+    const std::wstring toggleLbl = withAccel(fc::i18n::Tr(L"Dynamic cursor effects"), cfg.toggleHotkey);
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, openLbl.c_str());
     SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS, FALSE);
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0),
-                CMD_TOGGLE_ENABLE, fc::i18n::Tr(L"Dynamic cursor effects\tCtrl+Alt+M"));
+                CMD_TOGGLE_ENABLE, toggleLbl.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     const ThemePreset activePreset = cfg.DetectMatchingPreset();
@@ -268,10 +288,10 @@ void TrayUI::ShowContextMenu(
     AppendMenuW(themeMenu, MF_STRING | (activePreset == ThemePreset::Obsidian ? MF_CHECKED : 0),
                 CMD_PRESET_OBSIDIAN, fc::i18n::Tr(L"Obsidian Contrast (light office)"));
     AppendMenuW(themeMenu, MF_STRING | (activePreset == ThemePreset::Invert ? MF_CHECKED : 0),
-                CMD_PRESET_INVERT, fc::i18n::Tr(L"Adaptive B/W (universal)"));
+                CMD_PRESET_INVERT, fc::i18n::Tr(L"Adaptive Invert (universal)"));
     AppendMenuW(themeMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(themeMenu, MF_STRING | (activePreset == ThemePreset::Custom ? MF_CHECKED : 0),
-                CMD_PRESET_CUSTOM, fc::i18n::Tr(L"Custom"));
+                CMD_PRESET_CUSTOM, cfg.FormatActivePresetLabel().c_str());
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(themeMenu), fc::i18n::Tr(L"Visual presets"));
 
     HMENU styleMenu = CreatePopupMenu();
@@ -293,23 +313,25 @@ void TrayUI::ShowContextMenu(
                 CMD_STYLE_CUSTOMSKIN, fc::i18n::Tr(L"Custom Skin"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(styleMenu), fc::i18n::Tr(L"Pointer style"));
 
+    const UINT trailSubFlag = cfg.enableTrail ? 0u : MF_GRAYED;
     HMENU trailMenu = CreatePopupMenu();
-    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Comet ? MF_CHECKED : 0),
+    AppendMenuW(trailMenu, MF_STRING | trailSubFlag | (cfg.trailStyle == TrailStyle::Comet ? MF_CHECKED : 0),
                 CMD_TRAIL_COMET, fc::i18n::Tr(L"Liquid Comet (default)"));
-    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Neon ? MF_CHECKED : 0),
+    AppendMenuW(trailMenu, MF_STRING | trailSubFlag | (cfg.trailStyle == TrailStyle::Neon ? MF_CHECKED : 0),
                 CMD_TRAIL_NEON, fc::i18n::Tr(L"Neon Ribbon"));
-    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Beads ? MF_CHECKED : 0),
+    AppendMenuW(trailMenu, MF_STRING | trailSubFlag | (cfg.trailStyle == TrailStyle::Beads ? MF_CHECKED : 0),
                 CMD_TRAIL_BEADS, fc::i18n::Tr(L"osu! Bead Trail"));
-    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Minimal ? MF_CHECKED : 0),
+    AppendMenuW(trailMenu, MF_STRING | trailSubFlag | (cfg.trailStyle == TrailStyle::Minimal ? MF_CHECKED : 0),
                 CMD_TRAIL_MINIMAL, fc::i18n::Tr(L"Fine Line"));
-    AppendMenuW(trailMenu, MF_STRING | (cfg.trailStyle == TrailStyle::Fluid ? MF_CHECKED : 0),
+    AppendMenuW(trailMenu, MF_STRING | trailSubFlag | (cfg.trailStyle == TrailStyle::Fluid ? MF_CHECKED : 0),
                 CMD_TRAIL_FLUID, fc::i18n::Tr(L"Iridescent Fluid"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(trailMenu), fc::i18n::Tr(L"Trail style"));
 
+    const UINT morphSubFlag = cfg.enableMorph ? 0u : MF_GRAYED;
     HMENU morphMenu = CreatePopupMenu();
-    AppendMenuW(morphMenu, MF_STRING | (cfg.morphAnimation == MorphAnimStyle::Grow ? MF_CHECKED : 0),
+    AppendMenuW(morphMenu, MF_STRING | morphSubFlag | (cfg.morphAnimation == MorphAnimStyle::Grow ? MF_CHECKED : 0),
                 CMD_MORPH_GROW, fc::i18n::Tr(L"Stretch (keep orientation, default)"));
-    AppendMenuW(morphMenu, MF_STRING | (cfg.morphAnimation == MorphAnimStyle::Spin ? MF_CHECKED : 0),
+    AppendMenuW(morphMenu, MF_STRING | morphSubFlag | (cfg.morphAnimation == MorphAnimStyle::Spin ? MF_CHECKED : 0),
                 CMD_MORPH_SPIN, fc::i18n::Tr(L"Arc Return (classic spin)"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(morphMenu), fc::i18n::Tr(L"Morph animation"));
 
@@ -325,11 +347,11 @@ void TrayUI::ShowContextMenu(
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(hideMenu), fc::i18n::Tr(L"Idle auto-hide"));
 
     HMENU fxMenu = CreatePopupMenu();
-    AppendMenuW(fxMenu, MF_STRING | (cfg.speedColors ? MF_CHECKED : 0),
+    AppendMenuW(fxMenu, MF_STRING | trailSubFlag | (cfg.speedColors ? MF_CHECKED : 0),
                 CMD_TOGGLE_SPEED_COLORS, fc::i18n::Tr(L"Speed colors"));
-    AppendMenuW(fxMenu, MF_STRING | (cfg.slashEffect ? MF_CHECKED : 0),
+    AppendMenuW(fxMenu, MF_STRING | trailSubFlag | (cfg.slashEffect ? MF_CHECKED : 0),
                 CMD_TOGGLE_SLASH_EFFECT, fc::i18n::Tr(L"Speed slash"));
-    AppendMenuW(fxMenu, MF_STRING | (cfg.sparkParticles ? MF_CHECKED : 0),
+    AppendMenuW(fxMenu, MF_STRING | trailSubFlag | (cfg.sparkParticles ? MF_CHECKED : 0),
                 CMD_TOGGLE_SPARKS, fc::i18n::Tr(L"Spark particles"));
     AppendMenuW(fxMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(fxMenu, MF_STRING | (cfg.enableTrail ? MF_CHECKED : 0),
@@ -357,6 +379,8 @@ void TrayUI::ShowContextMenu(
                 CMD_TOGGLE_PHYSICS_BLUR, fc::i18n::Tr(L"Physical motion blur (per frame movement)"));
     AppendMenuW(menu, MF_STRING | (cfg.shakeToLocate ? MF_CHECKED : 0),
                 CMD_TOGGLE_SHAKE_LOCATE, fc::i18n::Tr(L"Shake to locate"));
+    AppendMenuW(menu, MF_STRING | (cfg.capsLockIndicator ? MF_CHECKED : 0),
+                CMD_TOGGLE_CAPSLOCK_OSD, fc::i18n::Tr(L"CapsLock indicator"));
     AppendMenuW(menu, MF_STRING | (cfg.excludeFromCapture ? MF_CHECKED : 0),
                 CMD_TOGGLE_EXCLUDE_CAPTURE, fc::i18n::Tr(L"Hide pointer in screenshots"));
     AppendMenuW(menu, MF_STRING | (cfg.clickPulse ? MF_CHECKED : 0),

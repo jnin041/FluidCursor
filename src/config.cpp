@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <iomanip>
+#include <sstream>
+#include <unordered_set>
 
 namespace fc {
 
@@ -62,174 +64,320 @@ bool ParseHexRGB(const std::string& raw, float& r, float& g, float& b) {
 std::string EscapeJsonString(const std::string& raw) {
     std::string out;
     out.reserve(raw.size() + 8);
-    for (char c : raw) {
+    for (unsigned char uc : raw) {
+        char c = static_cast<char>(uc);
         if (c == '\\') out += "\\\\";
         else if (c == '"') out += "\\\"";
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
-        else out.push_back(c);
+        else if (uc < 0x20) {
+            char buf[8]{};
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(uc));
+            out += buf;
+        } else {
+            out.push_back(c);
+        }
     }
     return out;
 }
 
-bool ExtractJsonString(const std::string& json, const std::string& key, std::string& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    size_t q1 = json.find('"', pos + 1);
-    if (q1 == std::string::npos) return false;
-    std::string decoded;
-    for (size_t i = q1 + 1; i < json.size(); ++i) {
-        char c = json[i];
-        if (c == '"') {
-            out = std::move(decoded);
-            return true;
+void AppendUtf8CodePoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+// Strict RFC-8259 JSON DOM for safe atomic config parsing & unknown-field preservation.
+struct JsonValue {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JsonValue> arr;
+    std::vector<std::pair<std::string, JsonValue>> obj;
+    std::string rawLiteral;
+
+    const JsonValue* Find(const std::string& key) const {
+        if (type != Type::Object) return nullptr;
+        for (const auto& [k, v] : obj) {
+            if (k == key) return &v;
         }
-        if (c == '\\' && i + 1 < json.size()) {
-            char n = json[++i];
-            if (n == '\\' || n == '"' || n == '/') decoded.push_back(n);
-            else if (n == 'n') decoded.push_back('\n');
-            else if (n == 'r') decoded.push_back('\r');
-            else if (n == 't') decoded.push_back('\t');
-            else decoded.push_back(n);
+        return nullptr;
+    }
+};
+
+class StrictJsonParser {
+public:
+    explicit StrictJsonParser(const std::string& src) : s_(src) {
+        // Strip optional UTF-8 BOM written by Windows editors (e.g. Notepad)
+        if (s_.size() >= 3 &&
+            static_cast<unsigned char>(s_[0]) == 0xEF &&
+            static_cast<unsigned char>(s_[1]) == 0xBB &&
+            static_cast<unsigned char>(s_[2]) == 0xBF) {
+            pos_ = 3;
+        }
+    }
+
+    bool ParseRootObject(JsonValue& out) {
+        SkipWs();
+        if (!ParseValue(out, 0) || out.type != JsonValue::Type::Object) return false;
+        SkipWs();
+        return pos_ == s_.size();
+    }
+
+private:
+    static constexpr int kMaxDepth = 48;
+
+    void SkipWs() {
+        while (pos_ < s_.size()) {
+            unsigned char c = static_cast<unsigned char>(s_[pos_]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos_;
+            else break;
+        }
+    }
+
+    bool ParseHex4(uint32_t& out) {
+        if (pos_ + 4 > s_.size()) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            int h = HexVal(s_[pos_++]);
+            if (h < 0) return false;
+            v = (v << 4) | static_cast<uint32_t>(h);
+        }
+        out = v;
+        return true;
+    }
+
+    bool ParseString(std::string& out) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+        ++pos_;
+        out.clear();
+        while (pos_ < s_.size()) {
+            unsigned char uc = static_cast<unsigned char>(s_[pos_++]);
+            if (uc == '"') return true;
+            if (uc < 0x20) return false; // Unescaped control character
+            if (uc == '\\') {
+                if (pos_ >= s_.size()) return false;
+                char esc = s_[pos_++];
+                switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!ParseHex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') return false;
+                        pos_ += 2;
+                        uint32_t low = 0;
+                        if (!ParseHex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        return false;
+                    }
+                    AppendUtf8CodePoint(out, cp);
+                    break;
+                }
+                default:
+                    return false;
+                }
+            } else {
+                out.push_back(static_cast<char>(uc));
+            }
+        }
+        return false; // Unterminated string
+    }
+
+    bool ParseNumber(double& out) {
+        size_t start = pos_;
+        if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size()) return false;
+        if (s_[pos_] == '0') {
+            ++pos_;
+        } else if (s_[pos_] >= '1' && s_[pos_] <= '9') {
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
         } else {
-            decoded.push_back(c);
+            return false;
+        }
+        if (pos_ < s_.size() && s_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
+        try {
+            double v = std::stod(s_.substr(start, pos_ - start));
+            if (!std::isfinite(v)) return false;
+            out = v;
+            return true;
+        } catch (...) {
+            return false;
         }
     }
-    return false;
-}
 
-bool ExtractJsonFloat(const std::string& json, const std::string& key, float& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    size_t end = pos;
-    while (end < json.size() &&
-           (std::isdigit(static_cast<unsigned char>(json[end])) ||
-            json[end] == '.' || json[end] == '-' || json[end] == '+')) {
-        ++end;
-    }
-    if (end == pos) return false;
-    try {
-        out = std::stof(json.substr(pos, end - pos));
-        return std::isfinite(out);
-    } catch (...) {
-        return false;
-    }
-}
-
-bool ExtractJsonInt(const std::string& json, const std::string& key, int& out) {
-    float f = 0.0f;
-    if (!ExtractJsonFloat(json, key, f)) return false;
-    out = static_cast<int>(std::lround(f));
-    return true;
-}
-
-bool ExtractJsonBool(const std::string& json, const std::string& key, bool& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (json.compare(pos, 4, "true") == 0) {
-        out = true;
-        return true;
-    }
-    if (json.compare(pos, 5, "false") == 0) {
-        out = false;
-        return true;
-    }
-    return false;
-}
-
-bool ExtractJsonStringArray(const std::string& json, const std::string& key, std::vector<std::string>& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    size_t lb = json.find('[', pos + 1);
-    if (lb == std::string::npos) return false;
-    size_t rb = json.find(']', lb + 1);
-    if (rb == std::string::npos) return false;
-
-    out.clear();
-    size_t cur = lb + 1;
-    while (cur < rb) {
-        size_t q1 = json.find('"', cur);
-        if (q1 == std::string::npos || q1 >= rb) break;
-        size_t q2 = json.find('"', q1 + 1);
-        if (q2 == std::string::npos || q2 >= rb) break;
-        std::string item = Trim(json.substr(q1 + 1, q2 - q1 - 1));
-        if (!item.empty()) out.push_back(item);
-        cur = q2 + 1;
-    }
-    return true;
-}
-
-bool ExtractAndStripJsonObject(
-    const std::string& json,
-    const std::string& key,
-    std::string& outObj,
-    std::string& outWithoutObj) {
-
-    const std::string pat = "\"" + key + "\"";
-    size_t keyPos = json.find(pat);
-    if (keyPos == std::string::npos) {
-        outWithoutObj = json;
-        return false;
-    }
-    size_t colon = json.find(':', keyPos + pat.size());
-    if (colon == std::string::npos) {
-        outWithoutObj = json;
-        return false;
-    }
-    size_t lb = colon + 1;
-    while (lb < json.size() && std::isspace(static_cast<unsigned char>(json[lb]))) ++lb;
-    if (lb >= json.size() || json[lb] != '{') {
-        outWithoutObj = json;
-        return false;
-    }
-    int depth = 0;
-    bool inStr = false;
-    size_t rb = std::string::npos;
-    for (size_t i = lb; i < json.size(); ++i) {
-        char c = json[i];
-        if (inStr) {
-            if (c == '\\' && i + 1 < json.size()) {
-                ++i;
-            } else if (c == '"') {
-                inStr = false;
-            }
-            continue;
-        }
+    bool ParseValue(JsonValue& out, int depth) {
+        if (depth > kMaxDepth) return false;
+        SkipWs();
+        if (pos_ >= s_.size()) return false;
+        const size_t valStart = pos_;
+        char c = s_[pos_];
         if (c == '"') {
-            inStr = true;
+            out.type = JsonValue::Type::String;
+            if (!ParseString(out.str)) return false;
         } else if (c == '{') {
-            ++depth;
-        } else if (c == '}') {
-            --depth;
-            if (depth == 0) {
-                rb = i;
-                break;
+            out.type = JsonValue::Type::Object;
+            ++pos_;
+            SkipWs();
+            if (pos_ < s_.size() && s_[pos_] == '}') {
+                ++pos_;
+            } else {
+                while (true) {
+                    SkipWs();
+                    std::string key;
+                    if (!ParseString(key)) return false;
+                    SkipWs();
+                    if (pos_ >= s_.size() || s_[pos_] != ':') return false;
+                    ++pos_;
+                    JsonValue val{};
+                    if (!ParseValue(val, depth + 1)) return false;
+                    // Last key wins if duplicated in hand-edited JSON
+                    bool replaced = false;
+                    for (auto& kv : out.obj) {
+                        if (kv.first == key) {
+                            kv.second = std::move(val);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        out.obj.emplace_back(std::move(key), std::move(val));
+                    }
+                    SkipWs();
+                    if (pos_ >= s_.size()) return false;
+                    if (s_[pos_] == ',') {
+                        ++pos_;
+                        continue;
+                    }
+                    if (s_[pos_] == '}') {
+                        ++pos_;
+                        break;
+                    }
+                    return false;
+                }
             }
+        } else if (c == '[') {
+            out.type = JsonValue::Type::Array;
+            ++pos_;
+            SkipWs();
+            if (pos_ < s_.size() && s_[pos_] == ']') {
+                ++pos_;
+            } else {
+                while (true) {
+                    JsonValue elem{};
+                    if (!ParseValue(elem, depth + 1)) return false;
+                    out.arr.push_back(std::move(elem));
+                    SkipWs();
+                    if (pos_ >= s_.size()) return false;
+                    if (s_[pos_] == ',') {
+                        ++pos_;
+                        continue;
+                    }
+                    if (s_[pos_] == ']') {
+                        ++pos_;
+                        break;
+                    }
+                    return false;
+                }
+            }
+        } else if (s_.compare(pos_, 4, "true") == 0) {
+            out.type = JsonValue::Type::Bool;
+            out.b = true;
+            pos_ += 4;
+        } else if (s_.compare(pos_, 5, "false") == 0) {
+            out.type = JsonValue::Type::Bool;
+            out.b = false;
+            pos_ += 5;
+        } else if (s_.compare(pos_, 4, "null") == 0) {
+            out.type = JsonValue::Type::Null;
+            pos_ += 4;
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            out.type = JsonValue::Type::Number;
+            if (!ParseNumber(out.num)) return false;
+        } else {
+            return false;
+        }
+        out.rawLiteral = s_.substr(valStart, pos_ - valStart);
+        return true;
+    }
+
+    const std::string& s_;
+    size_t pos_ = 0;
+};
+
+bool GetJsonString(const JsonValue& obj, const std::string& key, std::string& out) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->type != JsonValue::Type::String) return false;
+    out = v->str;
+    return true;
+}
+
+bool GetJsonBool(const JsonValue& obj, const std::string& key, bool& out) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->type != JsonValue::Type::Bool) return false;
+    out = v->b;
+    return true;
+}
+
+bool GetJsonFloat(const JsonValue& obj, const std::string& key, float& out) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->type != JsonValue::Type::Number || !std::isfinite(v->num)) return false;
+    out = static_cast<float>(v->num);
+    return true;
+}
+
+bool GetJsonInt(const JsonValue& obj, const std::string& key, int& out) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->type != JsonValue::Type::Number || !std::isfinite(v->num)) return false;
+    out = static_cast<int>(std::lround(v->num));
+    return true;
+}
+
+bool GetJsonStringArray(const JsonValue& obj, const std::string& key, std::vector<std::string>& out) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->type != JsonValue::Type::Array) return false;
+    out.clear();
+    for (const auto& elem : v->arr) {
+        if (elem.type == JsonValue::Type::String) {
+            std::string item = Trim(elem.str);
+            if (!item.empty()) out.push_back(std::move(item));
         }
     }
-    if (rb == std::string::npos) {
-        outWithoutObj = json;
-        return false;
-    }
-    outObj = json.substr(lb, rb - lb + 1);
-    outWithoutObj = json.substr(0, keyPos) + json.substr(rb + 1);
     return true;
 }
 
@@ -293,6 +441,261 @@ bool IsPortableModeRequested(const std::wstring& exeDir) {
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+struct SpecialKeyEntry {
+    UINT vk;
+    const char* name;
+    const char* lower;
+    const char* alias;
+};
+
+constexpr SpecialKeyEntry kSpecialKeys[] = {
+    { VK_SPACE,  "Space",    "space",    nullptr },
+    { VK_INSERT, "Insert",   "insert",   "ins" },
+    { VK_DELETE, "Delete",   "delete",   "del" },
+    { VK_HOME,   "Home",     "home",     nullptr },
+    { VK_END,    "End",      "end",      nullptr },
+    { VK_PRIOR,  "PageUp",   "pageup",   "pgup" },
+    { VK_NEXT,   "PageDown", "pagedown", "pgdn" },
+    { VK_UP,     "Up",       "up",       nullptr },
+    { VK_DOWN,   "Down",     "down",     nullptr },
+    { VK_LEFT,   "Left",     "left",     nullptr },
+    { VK_RIGHT,  "Right",    "right",    nullptr },
+    { VK_OEM_3,  "`",        "`",        "tilde" }
+};
+
+InvertMode ParseInvertModeKey(const std::string& raw) {
+    std::string k = ToLower(Trim(raw));
+    if (k == "bw" || k == "monochrome" || k == "blackwhite" || k == "mono") return InvertMode::BW;
+    if (k == "color" || k == "rgb" || k == "full" || k == "on" || k == "true") return InvertMode::Color;
+    return InvertMode::Off;
+}
+
+const char* InvertModeKeyName(InvertMode m) {
+    switch (m) {
+    case InvertMode::Color: return "color";
+    case InvertMode::BW:    return "bw";
+    default:                return "off";
+    }
+}
+
+bool SameHex(const std::string& a, const std::string& b) {
+    float ar = 0, ag = 0, ab = 0, br = 0, bg = 0, bb = 0;
+    if (!ParseHexRGB(a, ar, ag, ab) || !ParseHexRGB(b, br, bg, bb)) {
+        return ToLower(Trim(a)) == ToLower(Trim(b));
+    }
+    return std::abs(ar - br) < 0.015f && std::abs(ag - bg) < 0.015f && std::abs(ab - bb) < 0.015f;
+}
+
+bool NearF(float a, float b, float eps = 0.55f) {
+    return std::abs(a - b) <= eps;
+}
+
+// Single source of truth for all built-in preset visual & motion parameters.
+// Every built-in preset's HEX colors match ResolveTheme() 1:1 so editing any non-color
+// field never shifts the rendered pointer/glow/trail colors.
+AppConfig MakePresetTemplate(ThemePreset p) {
+    AppConfig t{};
+    t.preset = p;
+    t.basePreset = (p == ThemePreset::Custom) ? ThemePreset::Invert : p;
+    t.enableTrail = true;
+    t.enableMorph = true;
+    t.breathingEffect = false;
+    t.shakeToLocate = false;
+    t.arrowOpacity = 0.94f;
+    t.glowWidth = 1.0f;
+    t.morphFullSpeed = 1050.0f;
+    t.customGlowColor2Hex = "";
+    switch (p) {
+    case ThemePreset::Mist:
+        t.cursorStyle       = CursorStyle::Skydive;
+        t.trailStyle        = TrailStyle::Comet;
+        t.morphAnimation    = MorphAnimStyle::Grow;
+        t.realInvertCursor  = false;
+        t.speedColors       = false;
+        t.slashEffect       = false;
+        t.sparkParticles    = false;
+        t.physicsMotionBlur = false;
+        t.clickPulse        = true;
+        t.arrowSize         = 22.0f;
+        t.trailWidth        = 10.5f;
+        t.trailDurationMs   = 175.0f;
+        t.trailOpacity      = 0.42f;
+        t.glowStrength      = 0.16f;
+        t.morphStartSpeed   = 240.0f;
+        t.morphFullSpeed    = 1050.0f;
+        t.morphInMs         = 75.0f;
+        t.morphOutMs        = 135.0f;
+        t.maxTrailNodes     = 48;
+        t.customColorHex    = "#E3E8F2";
+        t.customAccentHex   = "#333B4D";
+        t.customTrailHex    = "#A8B2C2";
+        break;
+
+    case ThemePreset::Skydive:
+        t.cursorStyle       = CursorStyle::Skydive;
+        t.trailStyle        = TrailStyle::Comet;
+        t.morphAnimation    = MorphAnimStyle::Grow;
+        t.realInvertCursor  = false;
+        t.speedColors       = true;
+        t.slashEffect       = true;
+        t.sparkParticles    = true;
+        t.physicsMotionBlur = false;
+        t.clickPulse        = true;
+        t.arrowSize         = 22.0f;
+        t.trailWidth        = 11.0f;
+        t.trailDurationMs   = 185.0f;
+        t.trailOpacity      = 0.48f;
+        t.glowStrength      = 0.42f;
+        t.morphStartSpeed   = 220.0f;
+        t.morphFullSpeed    = 1050.0f;
+        t.morphInMs         = 70.0f;
+        t.morphOutMs        = 135.0f;
+        t.maxTrailNodes     = 64;
+        t.customColorHex    = "#F2FAFF";
+        t.customAccentHex   = "#47A3FA";
+        t.customTrailHex    = "#B8E3FF";
+        break;
+
+    case ThemePreset::Pure:
+        t.cursorStyle       = CursorStyle::PaperPlane;
+        t.trailStyle        = TrailStyle::Fluid;
+        t.morphAnimation    = MorphAnimStyle::Spin;
+        t.realInvertCursor  = false;
+        t.speedColors       = true;
+        t.slashEffect       = true;
+        t.sparkParticles    = true;
+        t.physicsMotionBlur = false;
+        t.clickPulse        = true;
+        t.arrowSize         = 24.0f;
+        t.trailWidth        = 13.0f;
+        t.trailDurationMs   = 210.0f;
+        t.trailOpacity      = 0.56f;
+        t.glowStrength      = 0.50f;
+        t.morphStartSpeed   = 200.0f;
+        t.morphFullSpeed    = 1050.0f;
+        t.morphInMs         = 65.0f;
+        t.morphOutMs        = 145.0f;
+        t.maxTrailNodes     = 80;
+        t.customColorHex    = "#F5F3FF";
+        t.customAccentHex   = "#7D5CFF";
+        t.customTrailHex    = "#66E8FA";
+        break;
+
+    case ThemePreset::Obsidian:
+        t.cursorStyle       = CursorStyle::Classic;
+        t.trailStyle        = TrailStyle::Minimal;
+        t.morphAnimation    = MorphAnimStyle::Grow;
+        t.realInvertCursor  = false;
+        t.speedColors       = false;
+        t.slashEffect       = false;
+        t.sparkParticles    = false;
+        t.physicsMotionBlur = false;
+        t.clickPulse        = true;
+        t.arrowSize         = 22.0f;
+        t.trailWidth        = 8.0f;
+        t.trailDurationMs   = 145.0f;
+        t.trailOpacity      = 0.46f;
+        t.glowStrength      = 0.14f;
+        t.morphStartSpeed   = 260.0f;
+        t.morphFullSpeed    = 1050.0f;
+        t.morphInMs         = 70.0f;
+        t.morphOutMs        = 125.0f;
+        t.maxTrailNodes     = 48;
+        t.customColorHex    = "#1F212B";
+        t.customAccentHex   = "#FCFCFF";
+        t.customTrailHex    = "#3D4557";
+        break;
+
+    case ThemePreset::Invert:
+        t.cursorStyle       = CursorStyle::Skydive;
+        t.trailStyle        = TrailStyle::Minimal;
+        t.morphAnimation    = MorphAnimStyle::Spin;
+        t.realInvertCursor  = true;
+        t.speedColors       = false;
+        t.slashEffect       = false;
+        t.sparkParticles    = false;
+        t.physicsMotionBlur = false;
+        t.clickPulse        = true;
+        t.arrowSize         = 22.0f;
+        t.trailWidth        = 16.0f;
+        t.trailDurationMs   = 145.0f;
+        t.trailOpacity      = 0.46f;
+        t.glowStrength      = 0.14f;
+        t.morphStartSpeed   = 260.0f;
+        t.morphFullSpeed    = 1050.0f;
+        t.morphInMs         = 70.0f;
+        t.morphOutMs        = 125.0f;
+        t.maxTrailNodes     = 48;
+        t.customColorHex    = "#2E3645";
+        t.customAccentHex   = "#FFFFFF";
+        t.customTrailHex    = "#EBF2FF";
+        break;
+
+    case ThemePreset::Custom:
+        break;
+    }
+    t.invertMode = t.realInvertCursor ? InvertMode::Color : InvertMode::Off;
+    t.rainbowCursor = false;
+    return t;
+}
+
+bool MatchesPresetTemplate(const AppConfig& cfg, ThemePreset p) {
+    const AppConfig ref = MakePresetTemplate(p);
+    return cfg.cursorStyle == ref.cursorStyle &&
+           cfg.trailStyle == ref.trailStyle &&
+           cfg.morphAnimation == ref.morphAnimation &&
+           cfg.enableTrail == ref.enableTrail &&
+           cfg.enableMorph == ref.enableMorph &&
+           cfg.realInvertCursor == ref.realInvertCursor &&
+           cfg.invertMode == ref.invertMode &&
+           cfg.rainbowCursor == ref.rainbowCursor &&
+           cfg.breathingEffect == ref.breathingEffect &&
+           cfg.speedColors == ref.speedColors &&
+           cfg.slashEffect == ref.slashEffect &&
+           cfg.sparkParticles == ref.sparkParticles &&
+           cfg.physicsMotionBlur == ref.physicsMotionBlur &&
+           cfg.clickPulse == ref.clickPulse &&
+           cfg.shakeToLocate == ref.shakeToLocate &&
+           NearF(cfg.arrowSize, ref.arrowSize, 0.4f) &&
+           NearF(cfg.arrowOpacity, ref.arrowOpacity, 0.015f) &&
+           NearF(cfg.glowStrength, ref.glowStrength, 0.02f) &&
+           NearF(cfg.glowWidth, ref.glowWidth, 0.04f) &&
+           NearF(cfg.trailWidth, ref.trailWidth, 0.55f) &&
+           NearF(cfg.trailDurationMs, ref.trailDurationMs, 3.0f) &&
+           NearF(cfg.trailOpacity, ref.trailOpacity, 0.015f) &&
+           NearF(cfg.morphStartSpeed, ref.morphStartSpeed, 6.0f) &&
+           NearF(cfg.morphFullSpeed, ref.morphFullSpeed, 10.0f) &&
+           NearF(cfg.morphInMs, ref.morphInMs, 3.0f) &&
+           NearF(cfg.morphOutMs, ref.morphOutMs, 3.0f) &&
+           cfg.maxTrailNodes == ref.maxTrailNodes &&
+           SameHex(cfg.customColorHex, ref.customColorHex) &&
+           SameHex(cfg.customAccentHex, ref.customAccentHex) &&
+           SameHex(cfg.customGlowColor2Hex, ref.customGlowColor2Hex) &&
+           SameHex(cfg.customTrailHex, ref.customTrailHex);
+}
+
+const std::unordered_set<std::string>& KnownTopLevelKeys() {
+    static const std::unordered_set<std::string> kKeys = {
+        "language", "preset", "basePreset", "cursorStyle", "trailStyle",
+        "morphAnimation", "recoveryStyle", "keepArrowOrientation",
+        "arrowSize", "trailWidth", "trailDurationMs", "trailOpacity",
+        "speedColors", "arrowOpacity", "morphStartSpeed", "morphFullSpeed",
+        "slashEffect", "morphInMs", "morphOutMs",
+        "enableTrail", "enableMorph", "realInvertCursor", "invertMode",
+        "rainbowCursor", "breathingEffect", "pauseInFullscreen", "clickPulse",
+        "physicsMotionBlur", "shakeToLocate", "cpuRendering", "gpuAcceleration",
+        "excludeFromCapture", "hardwareCursorMode", "autoHardwareCursorInRemote",
+        "remoteCursorScale", "enableHotkeys", "toggleHotkey", "settingsHotkey",
+        "hideTrayIcon", "capsLockIndicator", "capsLockIndicatorPos",
+        "glowStrength", "glowWidth", "sparkParticles", "autoHideDelaySec",
+        "maxTrailNodes", "disabledProcesses",
+        "customColor", "customAccent", "customGlowColor2", "customTrailColor",
+        "customSkinPath", "customSkinOffsetX", "customSkinOffsetY",
+        "savedProfile"
+    };
+    return kKeys;
+}
+
 } // namespace
 
 const wchar_t* PresetDisplayName(ThemePreset preset) {
@@ -301,7 +704,7 @@ const wchar_t* PresetDisplayName(ThemePreset preset) {
     case ThemePreset::Skydive:  return fc::i18n::Tr(L"Ice Blue");
     case ThemePreset::Pure:     return fc::i18n::Tr(L"Neon Fluid");
     case ThemePreset::Obsidian: return fc::i18n::Tr(L"Obsidian");
-    case ThemePreset::Invert:   return fc::i18n::Tr(L"Adaptive B/W");
+    case ThemePreset::Invert:   return fc::i18n::Tr(L"Adaptive Invert");
     case ThemePreset::Custom:   return fc::i18n::Tr(L"Custom");
     }
     return fc::i18n::Tr(L"Minimal Silver");
@@ -428,145 +831,118 @@ std::string MorphAnimStyleKeyName(MorphAnimStyle style) {
     return "grow";
 }
 
-InvertMode ParseInvertModeKey(const std::string& raw) {
-    std::string k = ToLower(Trim(raw));
-    if (k == "bw" || k == "monochrome" || k == "blackwhite" || k == "mono") return InvertMode::BW;
-    if (k == "color" || k == "rgb" || k == "full" || k == "on" || k == "true") return InvertMode::Color;
-    return InvertMode::Off;
-}
-
-const char* InvertModeKeyName(InvertMode m) {
-    switch (m) {
-    case InvertMode::Color: return "color";
-    case InvertMode::BW:    return "bw";
-    default:                return "off";
-    }
-}
-
 MorphAnimStyle ParseMorphAnimStyleKey(const std::string& key) {
     std::string k = ToLower(Trim(key));
     if (k == "spin" || k == "rotate" || k == "classic") return MorphAnimStyle::Spin;
     return MorphAnimStyle::Grow;
 }
 
+const wchar_t* CapsLockPosDisplayName(CapsLockPos pos) {
+    switch (pos) {
+    case CapsLockPos::Corner: return fc::i18n::Tr(L"Bottom-right");
+    case CapsLockPos::Cursor: return fc::i18n::Tr(L"Follow cursor");
+    default:                  return fc::i18n::Tr(L"Bottom-center");
+    }
+}
+
+std::string CapsLockPosKeyName(CapsLockPos pos) {
+    switch (pos) {
+    case CapsLockPos::Corner: return "corner";
+    case CapsLockPos::Cursor: return "cursor";
+    default:                  return "bottom-center";
+    }
+}
+
+CapsLockPos ParseCapsLockPosKey(const std::string& key) {
+    std::string k = ToLower(Trim(key));
+    if (k == "corner" || k == "bottom-right" || k == "bottomright") return CapsLockPos::Corner;
+    if (k == "cursor" || k == "follow" || k == "pointer") return CapsLockPos::Cursor;
+    return CapsLockPos::BottomCenter;
+}
+
 ThemeColors AppConfig::ResolveTheme() const {
+    // Always resolve visual coefficients from the preserved basePreset and explicit HEX colors,
+    // independent of whether `preset` display label flipped to Custom!
+    const ThemePreset effectiveBase =
+        (basePreset != ThemePreset::Custom) ? basePreset
+                                            : ((preset != ThemePreset::Custom) ? preset : ThemePreset::Invert);
+    const AppConfig tpl = MakePresetTemplate(effectiveBase);
+
+    float cr = 0.89f, cg = 0.91f, cb = 0.95f;
+    float ar = 0.28f, ag = 0.64f, ab = 0.98f;
+    float tr = 0.66f, tg = 0.70f, tb = 0.76f;
+    ParseHexRGB(tpl.customColorHex, cr, cg, cb);
+    ParseHexRGB(tpl.customAccentHex, ar, ag, ab);
+    ParseHexRGB(tpl.customTrailHex, tr, tg, tb);
+
+    if (!customColorHex.empty())  ParseHexRGB(customColorHex, cr, cg, cb);
+    if (!customAccentHex.empty()) ParseHexRGB(customAccentHex, ar, ag, ab);
+    if (!customTrailHex.empty()) {
+        ParseHexRGB(customTrailHex, tr, tg, tb);
+    } else if (basePreset == ThemePreset::Custom) {
+        tr = cr * 0.65f + ar * 0.35f;
+        tg = cg * 0.65f + ag * 0.35f;
+        tb = cb * 0.65f + ab * 0.35f;
+    }
+
+    const float trailLuma = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
+
     ThemeColors t{};
-    switch (preset) {
+    switch (effectiveBase) {
     case ThemePreset::Mist:
-        t.arrowFill   = { 0.89f, 0.91f, 0.95f, arrowOpacity };
-        t.arrowRim    = { 0.20f, 0.23f, 0.30f, 0.56f };
-        t.arrowShadow = { 0.04f, 0.05f, 0.08f, 0.32f };
-        t.trailCore   = { 0.66f, 0.70f, 0.76f, 1.0f };
-        t.trailEdge   = { 0.16f, 0.19f, 0.25f, 0.22f };
+        t.arrowFill       = { cr, cg, cb, arrowOpacity };
+        t.arrowRim        = { ar, ag, ab, 0.56f };
+        t.arrowShadow     = { 0.04f, 0.05f, 0.08f, 0.32f };
+        t.trailCore       = { tr, tg, tb, 1.0f };
+        t.trailEdge       = { ar * 0.80f, ag * 0.82f, ab * 0.83f, 0.22f };
         t.trailAlphaScale = 1.0f;
-        t.glowBoost = glowStrength;
+        t.glowBoost       = glowStrength;
         break;
 
     case ThemePreset::Skydive:
-        t.arrowFill   = { 0.95f, 0.98f, 1.00f, arrowOpacity };
-        t.arrowRim    = { 0.28f, 0.64f, 0.98f, 0.82f };
-        t.arrowShadow = { 0.18f, 0.56f, 0.98f, 0.42f };
-        t.trailCore   = { 0.72f, 0.89f, 1.00f, 1.0f };
-        t.trailEdge   = { 0.22f, 0.62f, 1.00f, 0.48f };
+        t.arrowFill       = { cr, cg, cb, arrowOpacity };
+        t.arrowRim        = { ar, ag, ab, 0.82f };
+        t.arrowShadow     = { ar * 0.64f, ag * 0.88f, ab, 0.42f };
+        t.trailCore       = { tr, tg, tb, 1.0f };
+        t.trailEdge       = { ar * 0.79f, ag * 0.97f, ab, 0.48f };
         t.trailAlphaScale = 1.25f;
-        t.glowBoost = std::max(glowStrength, 0.42f);
+        t.glowBoost       = std::max(glowStrength, 0.42f);
         break;
 
     case ThemePreset::Obsidian:
-        t.arrowFill   = { 0.12f, 0.13f, 0.17f, std::min(1.0f, arrowOpacity + 0.05f) };
-        t.arrowRim    = { 0.99f, 0.99f, 1.00f, 0.97f };
-        t.arrowShadow = { 0.02f, 0.03f, 0.06f, 0.36f };
-        t.trailCore   = { 0.24f, 0.27f, 0.34f, 1.0f };
-        t.trailEdge   = { 0.94f, 0.96f, 1.00f, 0.42f };
+        t.arrowFill       = { cr, cg, cb, std::min(1.0f, arrowOpacity + 0.05f) };
+        t.arrowRim        = { ar, ag, ab, 0.97f };
+        t.arrowShadow     = { 0.02f, 0.03f, 0.06f, 0.36f };
+        t.trailCore       = { tr, tg, tb, 1.0f };
+        t.trailEdge       = { ar * 0.95f, ag * 0.97f, ab, 0.42f };
         t.trailAlphaScale = 1.15f;
-        t.glowBoost = glowStrength * 0.6f;
+        t.glowBoost       = glowStrength * 0.6f;
         break;
 
     case ThemePreset::Pure:
-        // Vibrant neon-violet & cyan iridescent preset (used with Fluid trail & PaperPlane)
-        t.arrowFill   = { 0.96f, 0.95f, 1.00f, arrowOpacity };
-        t.arrowRim    = { 0.49f, 0.36f, 1.00f, 0.86f };
-        t.arrowShadow = { 0.38f, 0.24f, 0.92f, 0.44f };
-        t.trailCore   = { 0.40f, 0.91f, 0.98f, 1.0f };
-        t.trailEdge   = { 0.49f, 0.36f, 1.00f, 0.56f };
+        t.arrowFill       = { cr, cg, cb, arrowOpacity };
+        t.arrowRim        = { ar, ag, ab, 0.86f };
+        t.arrowShadow     = { ar * 0.78f, ag * 0.67f, ab * 0.92f, 0.44f };
+        t.trailCore       = { tr, tg, tb, 1.0f };
+        t.trailEdge       = { ar, ag, ab, 0.56f };
         t.trailAlphaScale = 1.25f;
-        t.glowBoost = std::max(glowStrength, 0.48f);
+        t.glowBoost       = std::max(glowStrength, 0.48f);
         break;
 
     case ThemePreset::Invert:
-        // Dual-polarity frosted high-contrast palette: crisp dark translucent fill + pure white rim
-        // + dark outer shadow + luminous core / dark edge trail, legible on both pure #000 and #FFF.
-        t.arrowFill   = { 0.18f, 0.21f, 0.27f, std::min(0.86f, arrowOpacity) };
-        t.arrowRim    = { 1.00f, 1.00f, 1.00f, 0.98f };
-        t.arrowShadow = { 0.02f, 0.02f, 0.04f, 0.56f };
-        t.trailCore   = { 0.92f, 0.95f, 1.00f, 1.0f };
-        t.trailEdge   = { 0.08f, 0.10f, 0.15f, 0.62f };
-        t.trailAlphaScale = 1.12f;
-        t.glowBoost = std::max(glowStrength, 0.30f);
-        break;
-
-    case ThemePreset::Custom: {
-        float cr = 0.89f, cg = 0.91f, cb = 0.95f;
-        float ar = 0.28f, ag = 0.64f, ab = 0.98f;
-        ParseHexRGB(customColorHex, cr, cg, cb);
-        ParseHexRGB(customAccentHex, ar, ag, ab);
-
-        float tr = cr * 0.65f + ar * 0.35f;
-        float tg = cg * 0.65f + ag * 0.35f;
-        float tb = cb * 0.65f + ab * 0.35f;
-        if (!customTrailHex.empty()) {
-            ParseHexRGB(customTrailHex, tr, tg, tb);
-        }
-
-        const float fillLuma   = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
-        const float accentLuma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
-        const float trailLuma  = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
-
-        if (fillLuma < 0.30f && accentLuma > 0.88f && trailLuma > 0.75f) {
-            // Dual-polarity contrast continuity (e.g. customized starting from Invert preset)
-            t.arrowFill   = { cr, cg, cb, std::min(0.86f, arrowOpacity) };
-            t.arrowRim    = { ar, ag, ab, 0.98f };
-            t.arrowShadow = { 0.02f, 0.02f, 0.04f, 0.56f };
-            t.trailCore   = { tr, tg, tb, 1.0f };
+    default:
+        t.arrowFill       = { cr, cg, cb, std::min(0.86f, arrowOpacity) };
+        t.arrowRim        = { ar, ag, ab, 0.98f };
+        t.arrowShadow     = { 0.02f, 0.02f, 0.04f, 0.56f };
+        t.trailCore       = { tr, tg, tb, 1.0f };
+        if (trailLuma > 0.65f) {
             t.trailEdge   = { 0.08f, 0.10f, 0.15f, 0.62f };
-            t.trailAlphaScale = 1.12f;
-            t.glowBoost = std::max(glowStrength, 0.28f);
-        } else if (fillLuma < 0.25f && accentLuma > 0.85f) {
-            // Dark-ink high-contrast continuity (e.g. customized starting from Obsidian preset)
-            t.arrowFill   = { cr, cg, cb, std::min(1.0f, arrowOpacity + 0.05f) };
-            t.arrowRim    = { ar, ag, ab, 0.97f };
-            t.arrowShadow = { 0.02f, 0.03f, 0.06f, 0.36f };
-            t.trailCore   = { tr, tg, tb, 1.0f };
-            t.trailEdge   = { ar, ag, ab, 0.42f };
-            t.trailAlphaScale = 1.15f;
-            t.glowBoost = glowStrength * 0.65f;
-        } else if (fillLuma > 0.75f && accentLuma < 0.45f) {
-            // Frosted mist continuity (e.g. customized starting from Mist preset)
-            t.arrowFill   = { cr, cg, cb, arrowOpacity };
-            t.arrowRim    = { ar, ag, ab, 0.58f };
-            t.arrowShadow = { 0.04f, 0.05f, 0.08f, 0.32f };
-            t.trailCore   = { tr, tg, tb, 1.0f };
-            t.trailEdge   = { ar * 0.6f, ag * 0.6f, ab * 0.6f, 0.24f };
-            t.trailAlphaScale = 1.0f;
-            t.glowBoost = glowStrength;
         } else {
-            float rimR = ar, rimG = ag, rimB = ab, rimA = 0.82f;
-            if (fillLuma < 0.25f) {
-                rimR = std::max(ar, 0.85f);
-                rimG = std::max(ag, 0.85f);
-                rimB = std::max(ab, 0.85f);
-                rimA = 0.88f;
-            }
-            t.arrowFill   = { cr, cg, cb, arrowOpacity };
-            t.arrowRim    = { rimR, rimG, rimB, rimA };
-            t.arrowShadow = { ar * 0.45f, ag * 0.45f, ab * 0.45f, 0.38f };
-            t.trailCore   = { tr, tg, tb, 1.0f };
             t.trailEdge   = { ar, ag, ab, 0.48f };
-            t.trailAlphaScale = 1.20f;
-            t.glowBoost = std::max(glowStrength, 0.32f);
         }
+        t.trailAlphaScale = 1.12f;
+        t.glowBoost       = std::max(glowStrength, 0.30f);
         break;
-    }
     }
 
     if (trailStyle == TrailStyle::Neon) {
@@ -592,220 +968,45 @@ ThemeColors AppConfig::ResolveTheme() const {
     return t;
 }
 
-namespace {
-
-bool SameHex(const std::string& a, const std::string& b) {
-    float ar = 0, ag = 0, ab = 0, br = 0, bg = 0, bb = 0;
-    if (!ParseHexRGB(a, ar, ag, ab) || !ParseHexRGB(b, br, bg, bb)) {
-        return ToLower(Trim(a)) == ToLower(Trim(b));
-    }
-    return std::abs(ar - br) < 0.015f && std::abs(ag - bg) < 0.015f && std::abs(ab - bb) < 0.015f;
-}
-
-bool NearF(float a, float b, float eps = 0.55f) {
-    return std::abs(a - b) <= eps;
-}
-
-AppConfig MakePresetTemplate(ThemePreset p) {
-    AppConfig t{};
-    t.preset = p;
-    switch (p) {
-    case ThemePreset::Mist:
-        t.cursorStyle      = CursorStyle::Skydive;
-        t.trailStyle       = TrailStyle::Comet;
-        t.morphAnimation   = MorphAnimStyle::Grow;
-        t.realInvertCursor = false;
-        t.speedColors      = false;
-        t.slashEffect      = false;
-        t.sparkParticles   = false;
-        t.physicsMotionBlur = false;
-        t.clickPulse       = true;
-        t.arrowSize        = 22.0f;
-        t.trailWidth       = 10.5f;
-        t.trailDurationMs  = 175.0f;
-        t.trailOpacity     = 0.42f;
-        t.glowStrength     = 0.16f;
-        t.morphStartSpeed  = 240.0f;
-        t.morphInMs        = 75.0f;
-        t.morphOutMs       = 135.0f;
-        t.maxTrailNodes    = 48;
-        t.customColorHex   = "#E3E8F2";
-        t.customAccentHex  = "#4B5568";
-        t.customTrailHex   = "#A8B2C2";
-        break;
-
-    case ThemePreset::Skydive:
-        t.cursorStyle      = CursorStyle::Skydive;
-        t.trailStyle       = TrailStyle::Comet;
-        t.morphAnimation   = MorphAnimStyle::Grow;
-        t.realInvertCursor = false;
-        t.speedColors      = true;
-        t.slashEffect      = true;
-        t.sparkParticles   = true;
-        t.physicsMotionBlur = false;
-        t.clickPulse       = true;
-        t.arrowSize        = 22.0f;
-        t.trailWidth       = 11.0f;
-        t.trailDurationMs  = 185.0f;
-        t.trailOpacity     = 0.48f;
-        t.glowStrength     = 0.42f;
-        t.morphStartSpeed  = 220.0f;
-        t.morphInMs        = 70.0f;
-        t.morphOutMs       = 135.0f;
-        t.maxTrailNodes    = 64;
-        t.customColorHex   = "#F2FAFF";
-        t.customAccentHex  = "#47A3FA";
-        t.customTrailHex   = "#B8E3FF";
-        break;
-
-    case ThemePreset::Pure:
-        t.cursorStyle      = CursorStyle::PaperPlane;
-        t.trailStyle       = TrailStyle::Fluid;
-        t.morphAnimation   = MorphAnimStyle::Spin;
-        t.realInvertCursor = false;
-        t.speedColors      = true;
-        t.slashEffect      = true;
-        t.sparkParticles   = true;
-        t.physicsMotionBlur = false;
-        t.clickPulse       = true;
-        t.arrowSize        = 24.0f;
-        t.trailWidth       = 13.0f;
-        t.trailDurationMs  = 210.0f;
-        t.trailOpacity     = 0.56f;
-        t.glowStrength     = 0.50f;
-        t.morphStartSpeed  = 200.0f;
-        t.morphInMs        = 65.0f;
-        t.morphOutMs       = 145.0f;
-        t.maxTrailNodes    = 80;
-        t.customColorHex   = "#F5F3FF";
-        t.customAccentHex  = "#7C5CFF";
-        t.customTrailHex   = "#67E8F9";
-        break;
-
-    case ThemePreset::Obsidian:
-        t.cursorStyle      = CursorStyle::Classic;
-        t.trailStyle       = TrailStyle::Minimal;
-        t.morphAnimation   = MorphAnimStyle::Grow;
-        t.realInvertCursor = false;
-        t.speedColors      = false;
-        t.slashEffect      = false;
-        t.sparkParticles   = false;
-        t.physicsMotionBlur = false;
-        t.clickPulse       = true;
-        t.arrowSize        = 22.0f;
-        t.trailWidth       = 8.0f;
-        t.trailDurationMs  = 145.0f;
-        t.trailOpacity     = 0.46f;
-        t.glowStrength     = 0.14f;
-        t.morphStartSpeed  = 260.0f;
-        t.morphInMs        = 70.0f;
-        t.morphOutMs       = 125.0f;
-        t.maxTrailNodes    = 48;
-        t.customColorHex   = "#1E222B";
-        t.customAccentHex  = "#FFFFFF";
-        t.customTrailHex   = "#3D4454";
-        break;
-
-    case ThemePreset::Invert:
-        t.cursorStyle      = CursorStyle::Skydive;
-        t.trailStyle       = TrailStyle::Minimal;
-        t.morphAnimation   = MorphAnimStyle::Spin;
-        t.realInvertCursor = true;
-        t.speedColors      = false;
-        t.slashEffect      = false;
-        t.sparkParticles   = false;
-        t.physicsMotionBlur = false;
-        t.clickPulse       = true;
-        t.arrowSize        = 22.0f;
-        t.trailWidth       = 16.0f;
-        t.trailDurationMs  = 145.0f;
-        t.trailOpacity     = 0.46f;
-        t.glowStrength     = 0.14f;
-        t.morphStartSpeed  = 260.0f;
-        t.morphInMs        = 70.0f;
-        t.morphOutMs       = 125.0f;
-        t.maxTrailNodes    = 48;
-        t.customColorHex   = "#1E222B";
-        t.customAccentHex  = "#FFFFFF";
-        t.customTrailHex   = "#3D4454";
-        break;
-
-    case ThemePreset::Custom:
-        break;
-    }
-    t.invertMode = t.realInvertCursor ? InvertMode::Color : InvertMode::Off;
-    t.rainbowCursor = false;
-    return t;
-}
-
-bool MatchesPresetTemplate(const AppConfig& cfg, ThemePreset p) {
-    const AppConfig ref = MakePresetTemplate(p);
-    return cfg.cursorStyle == ref.cursorStyle &&
-           cfg.trailStyle == ref.trailStyle &&
-           cfg.morphAnimation == ref.morphAnimation &&
-           cfg.enableTrail == ref.enableTrail &&
-           cfg.enableMorph == ref.enableMorph &&
-           cfg.realInvertCursor == ref.realInvertCursor &&
-           cfg.invertMode == ref.invertMode &&
-           cfg.rainbowCursor == ref.rainbowCursor &&
-           cfg.breathingEffect == ref.breathingEffect &&
-           cfg.speedColors == ref.speedColors &&
-           cfg.slashEffect == ref.slashEffect &&
-           cfg.sparkParticles == ref.sparkParticles &&
-           cfg.physicsMotionBlur == ref.physicsMotionBlur &&
-           cfg.clickPulse == ref.clickPulse &&
-           NearF(cfg.arrowSize, ref.arrowSize, 0.4f) &&
-           NearF(cfg.glowWidth, ref.glowWidth, 0.04f) &&
-           NearF(cfg.trailWidth, ref.trailWidth, 0.55f) &&
-           NearF(cfg.trailDurationMs, ref.trailDurationMs, 3.0f) &&
-           NearF(cfg.trailOpacity, ref.trailOpacity, 0.015f) &&
-           NearF(cfg.morphStartSpeed, ref.morphStartSpeed, 6.0f) &&
-           NearF(cfg.morphInMs, ref.morphInMs, 3.0f) &&
-           NearF(cfg.morphOutMs, ref.morphOutMs, 3.0f) &&
-           cfg.maxTrailNodes == ref.maxTrailNodes &&
-           SameHex(cfg.customColorHex, ref.customColorHex) &&
-           SameHex(cfg.customAccentHex, ref.customAccentHex) &&
-           SameHex(cfg.customGlowColor2Hex, ref.customGlowColor2Hex) &&
-           SameHex(cfg.customTrailHex, ref.customTrailHex);
-}
-
-} // namespace
-
 void AppConfig::ApplyPreset(ThemePreset p) {
     if (p == ThemePreset::Custom) {
         preset = ThemePreset::Custom;
         return;
     }
     const AppConfig ref = MakePresetTemplate(p);
-    preset            = p;
-    cursorStyle       = ref.cursorStyle;
-    trailStyle        = ref.trailStyle;
-    morphAnimation    = ref.morphAnimation;
-    enableTrail       = ref.enableTrail;
-    enableMorph       = ref.enableMorph;
-    realInvertCursor  = ref.realInvertCursor;
-    invertMode        = ref.invertMode;
-    rainbowCursor     = ref.rainbowCursor;
-    breathingEffect   = ref.breathingEffect;
-    speedColors       = ref.speedColors;
-    slashEffect       = ref.slashEffect;
-    sparkParticles    = ref.sparkParticles;
-    physicsMotionBlur = ref.physicsMotionBlur;
-    clickPulse        = ref.clickPulse;
-    arrowSize         = ref.arrowSize;
-    trailWidth        = ref.trailWidth;
-    trailDurationMs   = ref.trailDurationMs;
-    trailOpacity      = ref.trailOpacity;
-    glowStrength      = ref.glowStrength;
-    glowWidth         = ref.glowWidth;
-    morphStartSpeed   = ref.morphStartSpeed;
-    morphInMs         = ref.morphInMs;
-    morphOutMs        = ref.morphOutMs;
-    maxTrailNodes     = ref.maxTrailNodes;
-    customColorHex    = ref.customColorHex;
-    customAccentHex   = ref.customAccentHex;
+    preset              = p;
+    basePreset          = p;
+    cursorStyle         = ref.cursorStyle;
+    trailStyle          = ref.trailStyle;
+    morphAnimation      = ref.morphAnimation;
+    enableTrail         = ref.enableTrail;
+    enableMorph         = ref.enableMorph;
+    realInvertCursor    = ref.realInvertCursor;
+    invertMode          = ref.invertMode;
+    rainbowCursor       = ref.rainbowCursor;
+    breathingEffect     = ref.breathingEffect;
+    speedColors         = ref.speedColors;
+    slashEffect         = ref.slashEffect;
+    sparkParticles      = ref.sparkParticles;
+    physicsMotionBlur   = ref.physicsMotionBlur;
+    clickPulse          = ref.clickPulse;
+    shakeToLocate       = ref.shakeToLocate;
+    arrowSize           = ref.arrowSize;
+    arrowOpacity        = ref.arrowOpacity;
+    trailWidth          = ref.trailWidth;
+    trailDurationMs     = ref.trailDurationMs;
+    trailOpacity        = ref.trailOpacity;
+    glowStrength        = ref.glowStrength;
+    glowWidth           = ref.glowWidth;
+    morphStartSpeed     = ref.morphStartSpeed;
+    morphFullSpeed      = ref.morphFullSpeed;
+    morphInMs           = ref.morphInMs;
+    morphOutMs          = ref.morphOutMs;
+    maxTrailNodes       = ref.maxTrailNodes;
+    customColorHex      = ref.customColorHex;
+    customAccentHex     = ref.customAccentHex;
     customGlowColor2Hex = ref.customGlowColor2Hex;
-    customTrailHex    = ref.customTrailHex;
+    customTrailHex      = ref.customTrailHex;
 }
 
 ThemePreset AppConfig::DetectMatchingPreset() const {
@@ -826,79 +1027,100 @@ ThemePreset AppConfig::DetectMatchingPreset() const {
 
 void AppConfig::SyncPresetFromValues() {
     preset = DetectMatchingPreset();
+    if (preset != ThemePreset::Custom) {
+        basePreset = preset;
+    }
+}
+
+std::wstring AppConfig::FormatActivePresetLabel() const {
+    const ThemePreset matched = DetectMatchingPreset();
+    if (matched != ThemePreset::Custom) {
+        return PresetDisplayName(matched);
+    }
+    if (basePreset != ThemePreset::Custom) {
+        return std::wstring(PresetDisplayName(basePreset)) + fc::i18n::Tr(L" · Edited");
+    }
+    return fc::i18n::Tr(L"Custom");
 }
 
 void AppConfig::SaveCurrentToProfile() {
     SavedProfile sp{};
-    sp.valid = true;
-    sp.cursorStyle = cursorStyle;
-    sp.trailStyle = trailStyle;
-    sp.morphAnimation = morphAnimation;
-    sp.enableTrail = enableTrail;
-    sp.enableMorph = enableMorph;
-    sp.realInvertCursor = (invertMode != InvertMode::Off);
-    sp.invertMode = invertMode;
-    sp.rainbowCursor = rainbowCursor;
-    sp.breathingEffect = breathingEffect;
-    sp.speedColors = speedColors;
-    sp.slashEffect = slashEffect;
-    sp.sparkParticles = sparkParticles;
-    sp.physicsMotionBlur = physicsMotionBlur;
-    sp.clickPulse = clickPulse;
-    sp.arrowSize = arrowSize;
-    sp.glowStrength = glowStrength;
-    sp.glowWidth = glowWidth;
-    sp.trailWidth = trailWidth;
-    sp.trailDurationMs = trailDurationMs;
-    sp.trailOpacity = trailOpacity;
-    sp.morphStartSpeed = morphStartSpeed;
-    sp.morphInMs = morphInMs;
-    sp.morphOutMs = morphOutMs;
-    sp.maxTrailNodes = maxTrailNodes;
-    sp.customColorHex = customColorHex;
-    sp.customAccentHex = customAccentHex;
+    sp.valid               = true;
+    sp.basePreset          = basePreset;
+    sp.cursorStyle         = cursorStyle;
+    sp.trailStyle          = trailStyle;
+    sp.morphAnimation      = morphAnimation;
+    sp.enableTrail         = enableTrail;
+    sp.enableMorph         = enableMorph;
+    sp.invertMode          = invertMode;
+    sp.realInvertCursor    = (invertMode != InvertMode::Off);
+    sp.rainbowCursor       = rainbowCursor && !sp.realInvertCursor;
+    sp.breathingEffect     = breathingEffect;
+    sp.speedColors         = speedColors;
+    sp.slashEffect         = slashEffect;
+    sp.sparkParticles      = sparkParticles;
+    sp.physicsMotionBlur   = physicsMotionBlur;
+    sp.clickPulse          = clickPulse;
+    sp.shakeToLocate       = shakeToLocate;
+    sp.arrowSize           = arrowSize;
+    sp.arrowOpacity        = arrowOpacity;
+    sp.glowStrength        = glowStrength;
+    sp.glowWidth           = glowWidth;
+    sp.trailWidth          = trailWidth;
+    sp.trailDurationMs     = trailDurationMs;
+    sp.trailOpacity        = trailOpacity;
+    sp.morphStartSpeed     = morphStartSpeed;
+    sp.morphFullSpeed      = morphFullSpeed;
+    sp.morphInMs           = morphInMs;
+    sp.morphOutMs          = morphOutMs;
+    sp.maxTrailNodes       = maxTrailNodes;
+    sp.customColorHex      = customColorHex;
+    sp.customAccentHex     = customAccentHex;
     sp.customGlowColor2Hex = customGlowColor2Hex;
-    sp.customTrailHex = customTrailHex;
-    sp.customSkinPath = customSkinPath;
-    sp.customSkinOffsetX = customSkinOffsetX;
-    sp.customSkinOffsetY = customSkinOffsetY;
+    sp.customTrailHex      = customTrailHex;
+    sp.customSkinPath      = customSkinPath;
+    sp.customSkinOffsetX   = customSkinOffsetX;
+    sp.customSkinOffsetY   = customSkinOffsetY;
     savedProfile = std::move(sp);
 }
 
 bool AppConfig::ApplySavedProfile() {
     if (!savedProfile.valid) return false;
-    cursorStyle = savedProfile.cursorStyle;
-    trailStyle = savedProfile.trailStyle;
-    morphAnimation = savedProfile.morphAnimation;
-    enableTrail = savedProfile.enableTrail;
-    enableMorph = savedProfile.enableMorph;
-    invertMode = savedProfile.invertMode;
-    realInvertCursor = (invertMode != InvertMode::Off);
-    rainbowCursor = savedProfile.rainbowCursor && !realInvertCursor;
-    breathingEffect = savedProfile.breathingEffect;
-    speedColors = savedProfile.speedColors;
-    slashEffect = savedProfile.slashEffect;
-    sparkParticles = savedProfile.sparkParticles;
-    physicsMotionBlur = savedProfile.physicsMotionBlur;
-    clickPulse = savedProfile.clickPulse;
-    arrowSize = savedProfile.arrowSize;
-    glowStrength = savedProfile.glowStrength;
-    glowWidth = savedProfile.glowWidth;
-    trailWidth = savedProfile.trailWidth;
-    trailDurationMs = savedProfile.trailDurationMs;
-    trailOpacity = savedProfile.trailOpacity;
-    morphStartSpeed = savedProfile.morphStartSpeed;
-    morphFullSpeed = std::max(morphStartSpeed + 480.0f, 920.0f);
-    morphInMs = savedProfile.morphInMs;
-    morphOutMs = savedProfile.morphOutMs;
-    maxTrailNodes = savedProfile.maxTrailNodes;
-    customColorHex = savedProfile.customColorHex;
-    customAccentHex = savedProfile.customAccentHex;
+    basePreset          = savedProfile.basePreset;
+    cursorStyle         = savedProfile.cursorStyle;
+    trailStyle          = savedProfile.trailStyle;
+    morphAnimation      = savedProfile.morphAnimation;
+    enableTrail         = savedProfile.enableTrail;
+    enableMorph         = savedProfile.enableMorph;
+    invertMode          = savedProfile.invertMode;
+    realInvertCursor    = (invertMode != InvertMode::Off);
+    rainbowCursor       = savedProfile.rainbowCursor && !realInvertCursor;
+    breathingEffect     = savedProfile.breathingEffect;
+    speedColors         = savedProfile.speedColors;
+    slashEffect         = savedProfile.slashEffect;
+    sparkParticles      = savedProfile.sparkParticles;
+    physicsMotionBlur   = savedProfile.physicsMotionBlur;
+    clickPulse          = savedProfile.clickPulse;
+    shakeToLocate       = savedProfile.shakeToLocate;
+    arrowSize           = savedProfile.arrowSize;
+    arrowOpacity        = savedProfile.arrowOpacity;
+    glowStrength        = savedProfile.glowStrength;
+    glowWidth           = savedProfile.glowWidth;
+    trailWidth          = savedProfile.trailWidth;
+    trailDurationMs     = savedProfile.trailDurationMs;
+    trailOpacity        = savedProfile.trailOpacity;
+    morphStartSpeed     = savedProfile.morphStartSpeed;
+    morphFullSpeed      = savedProfile.morphFullSpeed;
+    morphInMs           = savedProfile.morphInMs;
+    morphOutMs          = savedProfile.morphOutMs;
+    maxTrailNodes       = savedProfile.maxTrailNodes;
+    customColorHex      = savedProfile.customColorHex;
+    customAccentHex     = savedProfile.customAccentHex;
     customGlowColor2Hex = savedProfile.customGlowColor2Hex;
-    customTrailHex = savedProfile.customTrailHex;
-    customSkinPath = savedProfile.customSkinPath;
-    customSkinOffsetX = savedProfile.customSkinOffsetX;
-    customSkinOffsetY = savedProfile.customSkinOffsetY;
+    customTrailHex      = savedProfile.customTrailHex;
+    customSkinPath      = savedProfile.customSkinPath;
+    customSkinOffsetX   = savedProfile.customSkinOffsetX;
+    customSkinOffsetY   = savedProfile.customSkinOffsetY;
     SyncPresetFromValues();
     return true;
 }
@@ -941,7 +1163,6 @@ std::wstring ConfigManager::ResolveConfigPath(const std::wstring& exeDir) {
         return exeCfg;
     }
     const std::wstring userCfg = appDataDir + L"\\config.json";
-    // One-time seamless migration when moving from Program Files / read-only dir to %APPDATA%
     if (GetFileAttributesW(userCfg.c_str()) == INVALID_FILE_ATTRIBUTES &&
         GetFileAttributesW(exeCfg.c_str()) != INVALID_FILE_ATTRIBUTES) {
         CopyFileW(exeCfg.c_str(), userCfg.c_str(), TRUE);
@@ -955,206 +1176,312 @@ void ConfigManager::TouchWriteTime() {
     }
 }
 
+bool ConfigManager::EnsureFileExistsForOpen() {
+    const DWORD attrs = GetFileAttributesW(path_.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        // File already exists (even if malformed): NEVER overwrite before user opens it!
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+    if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+        const bool ok = Save(true);
+        if (ok) TouchWriteTime();
+        return ok;
+    }
+    return false;
+}
+
 bool ConfigManager::Load() {
-    std::ifstream ifs(path_);
+    std::ifstream ifs(path_, std::ios::binary);
     if (!ifs.is_open()) {
-        // A locked or unreadable file is not an invitation to truncate it.
         if (GetFileAttributesW(path_.c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetLastError() == ERROR_FILE_NOT_FOUND) {
-            Save();
-            TouchWriteTime();
+            if (Save(true)) TouchWriteTime();
         }
         return false;
     }
     std::stringstream ss;
     ss << ifs.rdbuf();
     std::string rawContent = ss.str();
-    std::string savedProfileJson;
-    std::string content;
-    const bool hasSavedProfileObj = ExtractAndStripJsonObject(rawContent, "savedProfile", savedProfileJson, content);
 
+    JsonValue root{};
+    StrictJsonParser parser(rawContent);
+    if (!parser.ParseRootObject(root)) {
+        // Strict rejection: preserve last valid in-memory config & savedProfile,
+        // and pause automatic write-back so we never overwrite a half-written/edited file.
+        autoSavePaused_ = true;
+        return false;
+    }
+
+    // Parse completely into a fresh default candidate so cold-start and hot-reload behave identically.
+    AppConfig cand{};
     std::string sVal;
-    config_.language = "auto";
-    if (ExtractJsonString(content, "language", sVal)) {
+    cand.language = "auto";
+    if (GetJsonString(root, "language", sVal)) {
         const std::wstring id(sVal.begin(), sVal.end());
-        if (fc::i18n::ValidLocaleId(id)) config_.language = sVal;
+        if (fc::i18n::ValidLocaleId(id)) cand.language = sVal;
     }
-    if (ExtractJsonString(content, "preset", sVal)) {
-        config_.preset = ParsePresetKey(sVal);
+
+    const bool hasPreset = GetJsonString(root, "preset", sVal);
+    if (hasPreset) {
+        cand.preset = ParsePresetKey(sVal);
     }
-    if (ExtractJsonString(content, "cursorStyle", sVal)) {
-        config_.cursorStyle = ParseCursorStyleKey(sVal);
+    std::string baseStr;
+    const bool hasBasePreset = GetJsonString(root, "basePreset", baseStr);
+    if (hasBasePreset) {
+        ThemePreset bp = ParsePresetKey(baseStr);
+        cand.basePreset = (bp != ThemePreset::Custom) ? bp : ThemePreset::Invert;
+    } else if (hasPreset && cand.preset != ThemePreset::Custom) {
+        cand.basePreset = cand.preset;
     }
-    if (ExtractJsonString(content, "trailStyle", sVal)) {
-        config_.trailStyle = ParseTrailStyleKey(sVal);
+
+    if (GetJsonString(root, "cursorStyle", sVal)) {
+        cand.cursorStyle = ParseCursorStyleKey(sVal);
     }
-    if (ExtractJsonString(content, "morphAnimation", sVal) ||
-        ExtractJsonString(content, "recoveryStyle", sVal)) {
-        config_.morphAnimation = ParseMorphAnimStyleKey(sVal);
+    if (GetJsonString(root, "trailStyle", sVal)) {
+        cand.trailStyle = ParseTrailStyleKey(sVal);
+    }
+    if (GetJsonString(root, "morphAnimation", sVal) ||
+        GetJsonString(root, "recoveryStyle", sVal)) {
+        cand.morphAnimation = ParseMorphAnimStyleKey(sVal);
     } else {
         bool legacyKeepOrient = false;
-        if (ExtractJsonBool(content, "keepArrowOrientation", legacyKeepOrient)) {
-            config_.morphAnimation = legacyKeepOrient ? MorphAnimStyle::Grow : MorphAnimStyle::Spin;
-        } else {
-            config_.morphAnimation = MorphAnimStyle::Grow;
+        if (GetJsonBool(root, "keepArrowOrientation", legacyKeepOrient)) {
+            cand.morphAnimation = legacyKeepOrient ? MorphAnimStyle::Grow : MorphAnimStyle::Spin;
         }
     }
-    ExtractJsonFloat(content, "arrowSize", config_.arrowSize);
-    ExtractJsonFloat(content, "trailWidth", config_.trailWidth);
-    ExtractJsonFloat(content, "trailDurationMs", config_.trailDurationMs);
-    ExtractJsonFloat(content, "trailOpacity", config_.trailOpacity);
-    ExtractJsonBool(content, "speedColors", config_.speedColors);
-    ExtractJsonFloat(content, "arrowOpacity", config_.arrowOpacity);
-    ExtractJsonFloat(content, "morphStartSpeed", config_.morphStartSpeed);
-    ExtractJsonFloat(content, "morphFullSpeed", config_.morphFullSpeed);
-    ExtractJsonBool(content, "slashEffect", config_.slashEffect);
-    ExtractJsonFloat(content, "morphInMs", config_.morphInMs);
-    ExtractJsonFloat(content, "morphOutMs", config_.morphOutMs);
-    ExtractJsonBool(content, "enableTrail", config_.enableTrail);
-    ExtractJsonBool(content, "enableMorph", config_.enableMorph);
-    if (!ExtractJsonBool(content, "realInvertCursor", config_.realInvertCursor)) {
-        config_.realInvertCursor = (config_.preset == ThemePreset::Invert);
+
+    GetJsonFloat(root, "arrowSize", cand.arrowSize);
+    GetJsonFloat(root, "trailWidth", cand.trailWidth);
+    GetJsonFloat(root, "trailDurationMs", cand.trailDurationMs);
+    GetJsonFloat(root, "trailOpacity", cand.trailOpacity);
+    GetJsonBool(root, "speedColors", cand.speedColors);
+    GetJsonFloat(root, "arrowOpacity", cand.arrowOpacity);
+    GetJsonFloat(root, "morphStartSpeed", cand.morphStartSpeed);
+    if (!GetJsonFloat(root, "morphFullSpeed", cand.morphFullSpeed)) {
+        cand.morphFullSpeed = std::max(cand.morphStartSpeed + 480.0f, 1050.0f);
+    }
+    GetJsonBool(root, "slashEffect", cand.slashEffect);
+    GetJsonFloat(root, "morphInMs", cand.morphInMs);
+    GetJsonFloat(root, "morphOutMs", cand.morphOutMs);
+    GetJsonBool(root, "enableTrail", cand.enableTrail);
+    GetJsonBool(root, "enableMorph", cand.enableMorph);
+
+    bool hasRealInvert = GetJsonBool(root, "realInvertCursor", cand.realInvertCursor);
+    if (!hasRealInvert) {
+        cand.realInvertCursor = (cand.preset == ThemePreset::Invert);
     }
     std::string invertModeStr;
-    if (ExtractJsonString(content, "invertMode", invertModeStr)) {
-        config_.invertMode = ParseInvertModeKey(invertModeStr);
-        config_.realInvertCursor = (config_.invertMode != InvertMode::Off);
+    if (GetJsonString(root, "invertMode", invertModeStr)) {
+        cand.invertMode = ParseInvertModeKey(invertModeStr);
+        cand.realInvertCursor = (cand.invertMode != InvertMode::Off);
     } else {
-        config_.invertMode = config_.realInvertCursor ? InvertMode::Color : InvertMode::Off;
+        cand.invertMode = cand.realInvertCursor ? InvertMode::Color : InvertMode::Off;
     }
-    ExtractJsonBool(content, "rainbowCursor", config_.rainbowCursor);
-    if (config_.realInvertCursor) {
-        config_.rainbowCursor = false;
-    }
-    ExtractJsonBool(content, "breathingEffect", config_.breathingEffect);
-    ExtractJsonBool(content, "pauseInFullscreen", config_.pauseInFullscreen);
-    ExtractJsonBool(content, "clickPulse", config_.clickPulse);
-    ExtractJsonBool(content, "physicsMotionBlur", config_.physicsMotionBlur);
-    ExtractJsonBool(content, "shakeToLocate", config_.shakeToLocate);
-    ExtractJsonBool(content, "cpuRendering", config_.cpuRendering);
-    ExtractJsonBool(content, "gpuAcceleration", config_.gpuAcceleration);
-    ExtractJsonBool(content, "excludeFromCapture", config_.excludeFromCapture);
-    ExtractJsonBool(content, "hardwareCursorMode", config_.hardwareCursorMode);
-    ExtractJsonBool(content, "autoHardwareCursorInRemote", config_.autoHardwareCursorInRemote);
-    ExtractJsonFloat(content, "remoteCursorScale", config_.remoteCursorScale);
-    ExtractJsonBool(content, "enableHotkeys", config_.enableHotkeys);
-    ExtractJsonString(content, "toggleHotkey", config_.toggleHotkey);
-    ExtractJsonString(content, "settingsHotkey", config_.settingsHotkey);
-    ExtractJsonBool(content, "hideTrayIcon", config_.hideTrayIcon);
-    ExtractJsonFloat(content, "glowStrength", config_.glowStrength);
-    ExtractJsonFloat(content, "glowWidth", config_.glowWidth);
-    ExtractJsonBool(content, "sparkParticles", config_.sparkParticles);
-    ExtractJsonFloat(content, "autoHideDelaySec", config_.autoHideDelaySec);
-    ExtractJsonInt(content, "maxTrailNodes", config_.maxTrailNodes);
-    ExtractJsonStringArray(content, "disabledProcesses", config_.disabledProcesses);
-
-    ExtractJsonString(content, "customSkinPath", config_.customSkinPath);
-    ExtractJsonFloat(content, "customSkinOffsetX", config_.customSkinOffsetX);
-    ExtractJsonFloat(content, "customSkinOffsetY", config_.customSkinOffsetY);
-    const bool hasCustomColor = ExtractJsonString(content, "customColor", config_.customColorHex);
-    const bool hasCustomAccent = ExtractJsonString(content, "customAccent", config_.customAccentHex);
-    if (!ExtractJsonString(content, "customGlowColor2", config_.customGlowColor2Hex)) {
-        config_.customGlowColor2Hex.clear();
-    }
-    const bool hasCustomTrail = ExtractJsonString(content, "customTrailColor", config_.customTrailHex);
-    if (config_.preset != ThemePreset::Custom && (!hasCustomColor || !hasCustomAccent || !hasCustomTrail || config_.customTrailHex.empty())) {
-        const AppConfig tpl = MakePresetTemplate(config_.preset);
-        if (!hasCustomColor) config_.customColorHex = tpl.customColorHex;
-        if (!hasCustomAccent) config_.customAccentHex = tpl.customAccentHex;
-        if (!hasCustomTrail || config_.customTrailHex.empty()) config_.customTrailHex = tpl.customTrailHex;
+    GetJsonBool(root, "rainbowCursor", cand.rainbowCursor);
+    if (cand.realInvertCursor) {
+        cand.rainbowCursor = false;
     }
 
-    config_.savedProfile = SavedProfile{};
-    if (hasSavedProfileObj && !savedProfileJson.empty()) {
+    GetJsonBool(root, "breathingEffect", cand.breathingEffect);
+    GetJsonBool(root, "pauseInFullscreen", cand.pauseInFullscreen);
+    GetJsonBool(root, "clickPulse", cand.clickPulse);
+    GetJsonBool(root, "physicsMotionBlur", cand.physicsMotionBlur);
+    GetJsonBool(root, "shakeToLocate", cand.shakeToLocate);
+    GetJsonBool(root, "cpuRendering", cand.cpuRendering);
+    GetJsonBool(root, "gpuAcceleration", cand.gpuAcceleration);
+    GetJsonBool(root, "excludeFromCapture", cand.excludeFromCapture);
+    GetJsonBool(root, "hardwareCursorMode", cand.hardwareCursorMode);
+    GetJsonBool(root, "autoHardwareCursorInRemote", cand.autoHardwareCursorInRemote);
+    GetJsonFloat(root, "remoteCursorScale", cand.remoteCursorScale);
+    GetJsonBool(root, "enableHotkeys", cand.enableHotkeys);
+    GetJsonString(root, "toggleHotkey", cand.toggleHotkey);
+    GetJsonString(root, "settingsHotkey", cand.settingsHotkey);
+    GetJsonBool(root, "hideTrayIcon", cand.hideTrayIcon);
+    GetJsonBool(root, "capsLockIndicator", cand.capsLockIndicator);
+    if (GetJsonString(root, "capsLockIndicatorPos", sVal)) {
+        cand.capsLockIndicatorPos = ParseCapsLockPosKey(sVal);
+    }
+    GetJsonFloat(root, "glowStrength", cand.glowStrength);
+    GetJsonFloat(root, "glowWidth", cand.glowWidth);
+    GetJsonBool(root, "sparkParticles", cand.sparkParticles);
+    GetJsonFloat(root, "autoHideDelaySec", cand.autoHideDelaySec);
+    GetJsonInt(root, "maxTrailNodes", cand.maxTrailNodes);
+    GetJsonStringArray(root, "disabledProcesses", cand.disabledProcesses);
+
+    GetJsonString(root, "customSkinPath", cand.customSkinPath);
+    GetJsonFloat(root, "customSkinOffsetX", cand.customSkinOffsetX);
+    GetJsonFloat(root, "customSkinOffsetY", cand.customSkinOffsetY);
+
+    const bool hasCustomColor  = GetJsonString(root, "customColor", cand.customColorHex);
+    const bool hasCustomAccent = GetJsonString(root, "customAccent", cand.customAccentHex);
+    if (!GetJsonString(root, "customGlowColor2", cand.customGlowColor2Hex)) {
+        cand.customGlowColor2Hex.clear();
+    }
+    const bool hasCustomTrail = GetJsonString(root, "customTrailColor", cand.customTrailHex);
+
+    // Seamless migration of legacy pre-v2.5.3 configs:
+    // Old Invert configs stored customTrailColor="#3D4454" / customColor="#1E222B" while ResolveTheme()
+    // ignored them and rendered "#EBF2FF" / "#2E3645". Migrate those exact defaults so visuals never jump!
+    if (!hasBasePreset && cand.preset == ThemePreset::Invert) {
+        if (hasCustomColor && SameHex(cand.customColorHex, "#1E222B")) {
+            cand.customColorHex = "#2E3645";
+        }
+        if (hasCustomTrail && SameHex(cand.customTrailHex, "#3D4454")) {
+            cand.customTrailHex = "#EBF2FF";
+        }
+    }
+    if (cand.preset != ThemePreset::Custom && (!hasCustomColor || !hasCustomAccent || !hasCustomTrail || cand.customTrailHex.empty())) {
+        const AppConfig tpl = MakePresetTemplate(cand.preset);
+        if (!hasCustomColor)  cand.customColorHex  = tpl.customColorHex;
+        if (!hasCustomAccent) cand.customAccentHex = tpl.customAccentHex;
+        if (!hasCustomTrail || cand.customTrailHex.empty()) cand.customTrailHex = tpl.customTrailHex;
+    }
+
+    cand.savedProfile = SavedProfile{};
+    if (const JsonValue* spObj = root.Find("savedProfile"); spObj && spObj->type == JsonValue::Type::Object) {
         SavedProfile sp{};
         sp.valid = true;
         std::string spStr;
-        if (ExtractJsonString(savedProfileJson, "cursorStyle", spStr)) sp.cursorStyle = ParseCursorStyleKey(spStr);
-        if (ExtractJsonString(savedProfileJson, "trailStyle", spStr)) sp.trailStyle = ParseTrailStyleKey(spStr);
-        if (ExtractJsonString(savedProfileJson, "morphAnimation", spStr)) sp.morphAnimation = ParseMorphAnimStyleKey(spStr);
-        ExtractJsonBool(savedProfileJson, "enableTrail", sp.enableTrail);
-        ExtractJsonBool(savedProfileJson, "enableMorph", sp.enableMorph);
-        ExtractJsonBool(savedProfileJson, "realInvertCursor", sp.realInvertCursor);
-        if (ExtractJsonString(savedProfileJson, "invertMode", spStr)) {
+        if (GetJsonString(*spObj, "basePreset", spStr)) {
+            ThemePreset bp = ParsePresetKey(spStr);
+            sp.basePreset = (bp != ThemePreset::Custom) ? bp : ThemePreset::Invert;
+        }
+        if (GetJsonString(*spObj, "cursorStyle", spStr)) sp.cursorStyle = ParseCursorStyleKey(spStr);
+        if (GetJsonString(*spObj, "trailStyle", spStr)) sp.trailStyle = ParseTrailStyleKey(spStr);
+        if (GetJsonString(*spObj, "morphAnimation", spStr)) sp.morphAnimation = ParseMorphAnimStyleKey(spStr);
+        GetJsonBool(*spObj, "enableTrail", sp.enableTrail);
+        GetJsonBool(*spObj, "enableMorph", sp.enableMorph);
+        GetJsonBool(*spObj, "realInvertCursor", sp.realInvertCursor);
+        if (GetJsonString(*spObj, "invertMode", spStr)) {
             sp.invertMode = ParseInvertModeKey(spStr);
             sp.realInvertCursor = (sp.invertMode != InvertMode::Off);
         } else {
             sp.invertMode = sp.realInvertCursor ? InvertMode::Color : InvertMode::Off;
         }
-        ExtractJsonBool(savedProfileJson, "rainbowCursor", sp.rainbowCursor);
+        GetJsonBool(*spObj, "rainbowCursor", sp.rainbowCursor);
         if (sp.realInvertCursor) sp.rainbowCursor = false;
-        ExtractJsonBool(savedProfileJson, "breathingEffect", sp.breathingEffect);
-        ExtractJsonBool(savedProfileJson, "speedColors", sp.speedColors);
-        ExtractJsonBool(savedProfileJson, "slashEffect", sp.slashEffect);
-        ExtractJsonBool(savedProfileJson, "sparkParticles", sp.sparkParticles);
-        ExtractJsonBool(savedProfileJson, "physicsMotionBlur", sp.physicsMotionBlur);
-        ExtractJsonBool(savedProfileJson, "clickPulse", sp.clickPulse);
-        ExtractJsonFloat(savedProfileJson, "arrowSize", sp.arrowSize);
-        ExtractJsonFloat(savedProfileJson, "glowStrength", sp.glowStrength);
-        ExtractJsonFloat(savedProfileJson, "glowWidth", sp.glowWidth);
-        ExtractJsonFloat(savedProfileJson, "trailWidth", sp.trailWidth);
-        ExtractJsonFloat(savedProfileJson, "trailDurationMs", sp.trailDurationMs);
-        ExtractJsonFloat(savedProfileJson, "trailOpacity", sp.trailOpacity);
-        ExtractJsonFloat(savedProfileJson, "morphStartSpeed", sp.morphStartSpeed);
-        ExtractJsonFloat(savedProfileJson, "morphInMs", sp.morphInMs);
-        ExtractJsonFloat(savedProfileJson, "morphOutMs", sp.morphOutMs);
-        ExtractJsonInt(savedProfileJson, "maxTrailNodes", sp.maxTrailNodes);
-        ExtractJsonString(savedProfileJson, "customColor", sp.customColorHex);
-        ExtractJsonString(savedProfileJson, "customAccent", sp.customAccentHex);
-        if (!ExtractJsonString(savedProfileJson, "customGlowColor2", sp.customGlowColor2Hex)) {
+        GetJsonBool(*spObj, "breathingEffect", sp.breathingEffect);
+        GetJsonBool(*spObj, "speedColors", sp.speedColors);
+        GetJsonBool(*spObj, "slashEffect", sp.slashEffect);
+        GetJsonBool(*spObj, "sparkParticles", sp.sparkParticles);
+        GetJsonBool(*spObj, "physicsMotionBlur", sp.physicsMotionBlur);
+        GetJsonBool(*spObj, "clickPulse", sp.clickPulse);
+        GetJsonBool(*spObj, "shakeToLocate", sp.shakeToLocate);
+        GetJsonFloat(*spObj, "arrowSize", sp.arrowSize);
+        GetJsonFloat(*spObj, "arrowOpacity", sp.arrowOpacity);
+        GetJsonFloat(*spObj, "glowStrength", sp.glowStrength);
+        GetJsonFloat(*spObj, "glowWidth", sp.glowWidth);
+        GetJsonFloat(*spObj, "trailWidth", sp.trailWidth);
+        GetJsonFloat(*spObj, "trailDurationMs", sp.trailDurationMs);
+        GetJsonFloat(*spObj, "trailOpacity", sp.trailOpacity);
+        GetJsonFloat(*spObj, "morphStartSpeed", sp.morphStartSpeed);
+        if (!GetJsonFloat(*spObj, "morphFullSpeed", sp.morphFullSpeed)) {
+            sp.morphFullSpeed = std::max(sp.morphStartSpeed + 480.0f, 1050.0f);
+        }
+        GetJsonFloat(*spObj, "morphInMs", sp.morphInMs);
+        GetJsonFloat(*spObj, "morphOutMs", sp.morphOutMs);
+        GetJsonInt(*spObj, "maxTrailNodes", sp.maxTrailNodes);
+        GetJsonString(*spObj, "customColor", sp.customColorHex);
+        GetJsonString(*spObj, "customAccent", sp.customAccentHex);
+        if (!GetJsonString(*spObj, "customGlowColor2", sp.customGlowColor2Hex)) {
             sp.customGlowColor2Hex.clear();
         }
-        ExtractJsonString(savedProfileJson, "customTrailColor", sp.customTrailHex);
-        ExtractJsonString(savedProfileJson, "customSkinPath", sp.customSkinPath);
-        ExtractJsonFloat(savedProfileJson, "customSkinOffsetX", sp.customSkinOffsetX);
-        ExtractJsonFloat(savedProfileJson, "customSkinOffsetY", sp.customSkinOffsetY);
-        config_.savedProfile = std::move(sp);
+        GetJsonString(*spObj, "customTrailColor", sp.customTrailHex);
+        GetJsonString(*spObj, "customSkinPath", sp.customSkinPath);
+        GetJsonFloat(*spObj, "customSkinOffsetX", sp.customSkinOffsetX);
+        GetJsonFloat(*spObj, "customSkinOffsetY", sp.customSkinOffsetY);
+        cand.savedProfile = std::move(sp);
     }
 
-    // Always-on core fusion & directional recovery behaviors (options removed from UI per v1.5)
-    config_.hideSystemArrow = true;
-    config_.directionalRecovery = true;
+    // Capture any unrecognized top-level fields so Save() preserves them verbatim.
+    std::vector<std::pair<std::string, std::string>> unknowns;
+    const auto& known = KnownTopLevelKeys();
+    for (const auto& [k, v] : root.obj) {
+        if (known.find(k) == known.end() && !v.rawLiteral.empty()) {
+            unknowns.emplace_back(k, v.rawLiteral);
+        }
+    }
 
-    ClampConfig(config_);
+    cand.hideSystemArrow = true;
+    cand.directionalRecovery = true;
+    ClampConfig(cand);
+    if (!hasPreset) {
+        cand.SyncPresetFromValues();
+    }
+
+    config_ = std::move(cand);
+    unknownTopFields_ = std::move(unknowns);
+    autoSavePaused_ = false;
+    lastSaveFailed_ = false;
+    hotReloadFailCount_ = 0;
+    hasFailedWriteTime_ = false;
     TouchWriteTime();
     return true;
 }
 
 void ConfigManager::ClampConfig(AppConfig& cfg) {
     if (!cfg.gpuAcceleration) cfg.cpuRendering = true;
-    cfg.arrowSize        = std::clamp(cfg.arrowSize, 12.0f, 56.0f);
-    cfg.trailWidth       = std::clamp(cfg.trailWidth, 3.0f, 32.0f);
-    cfg.trailDurationMs  = std::clamp(cfg.trailDurationMs, 60.0f, 600.0f);
-    cfg.trailOpacity     = std::clamp(cfg.trailOpacity, 0.05f, 1.0f);
-    cfg.arrowOpacity     = std::clamp(cfg.arrowOpacity, 0.2f, 1.0f);
-    cfg.morphStartSpeed  = std::clamp(cfg.morphStartSpeed, 40.0f, 1200.0f);
-    cfg.morphFullSpeed   = std::clamp(cfg.morphFullSpeed, cfg.morphStartSpeed + 120.0f, 4000.0f);
-    cfg.morphInMs        = std::clamp(cfg.morphInMs, 15.0f, 300.0f);
-    cfg.morphOutMs       = std::clamp(cfg.morphOutMs, 30.0f, 500.0f);
-    cfg.glowStrength     = std::clamp(cfg.glowStrength, 0.0f, 1.0f);
-    cfg.glowWidth        = std::clamp(cfg.glowWidth, 0.30f, 3.00f);
-    cfg.autoHideDelaySec = std::clamp(cfg.autoHideDelaySec, 0.0f, 300.0f);
-    cfg.maxTrailNodes    = std::clamp(cfg.maxTrailNodes, 12, 128);
+    auto clampParam = [](float v, ParamId pid) {
+        const auto& r = kParamRanges[static_cast<int>(pid)];
+        return std::clamp(v, r.minVal, r.maxVal);
+    };
+    cfg.arrowSize         = clampParam(cfg.arrowSize, ParamId::ArrowSize);
+    cfg.trailWidth        = clampParam(cfg.trailWidth, ParamId::TrailWidth);
+    cfg.trailDurationMs   = clampParam(cfg.trailDurationMs, ParamId::TrailDurationMs);
+    cfg.trailOpacity      = std::clamp(cfg.trailOpacity, 0.05f, 1.0f);
+    cfg.arrowOpacity      = std::clamp(cfg.arrowOpacity, 0.2f, 1.0f);
+    cfg.morphStartSpeed   = clampParam(cfg.morphStartSpeed, ParamId::MorphStartSpeed);
+    cfg.morphFullSpeed    = std::clamp(cfg.morphFullSpeed, cfg.morphStartSpeed + 120.0f,
+                                       kParamRanges[static_cast<int>(ParamId::MorphFullSpeed)].maxVal);
+    cfg.morphInMs         = clampParam(cfg.morphInMs, ParamId::MorphInMs);
+    cfg.morphOutMs        = clampParam(cfg.morphOutMs, ParamId::MorphOutMs);
+    cfg.glowStrength      = std::clamp(cfg.glowStrength, 0.0f, 1.0f);
+    cfg.glowWidth         = std::clamp(cfg.glowWidth, 0.30f, 3.00f);
+    cfg.autoHideDelaySec  = clampParam(cfg.autoHideDelaySec, ParamId::AutoHideDelaySec);
+    cfg.maxTrailNodes     = std::clamp(cfg.maxTrailNodes, 12, 128);
     cfg.remoteCursorScale = std::clamp(cfg.remoteCursorScale, 0.20f, 2.50f);
-    cfg.customSkinOffsetX = std::clamp(cfg.customSkinOffsetX, -60.0f, 60.0f);
-    cfg.customSkinOffsetY = std::clamp(cfg.customSkinOffsetY, -60.0f, 60.0f);
+    cfg.customSkinOffsetX = clampParam(cfg.customSkinOffsetX, ParamId::CustomSkinOffsetX);
+    cfg.customSkinOffsetY = clampParam(cfg.customSkinOffsetY, ParamId::CustomSkinOffsetY);
+    cfg.realInvertCursor  = (cfg.invertMode != InvertMode::Off);
+    if (cfg.realInvertCursor) {
+        cfg.rainbowCursor = false;
+    }
+    if (cfg.basePreset == ThemePreset::Custom) {
+        cfg.basePreset = ThemePreset::Invert;
+    }
     if (cfg.savedProfile.valid) {
         auto& sp = cfg.savedProfile;
-        sp.arrowSize        = std::clamp(sp.arrowSize, 12.0f, 56.0f);
-        sp.glowStrength     = std::clamp(sp.glowStrength, 0.0f, 1.0f);
-        sp.glowWidth        = std::clamp(sp.glowWidth, 0.30f, 3.00f);
-        sp.trailWidth       = std::clamp(sp.trailWidth, 3.0f, 32.0f);
-        sp.trailDurationMs  = std::clamp(sp.trailDurationMs, 60.0f, 600.0f);
-        sp.trailOpacity     = std::clamp(sp.trailOpacity, 0.05f, 1.0f);
-        sp.morphStartSpeed  = std::clamp(sp.morphStartSpeed, 40.0f, 1200.0f);
-        sp.morphInMs        = std::clamp(sp.morphInMs, 15.0f, 300.0f);
-        sp.morphOutMs       = std::clamp(sp.morphOutMs, 30.0f, 500.0f);
-        sp.maxTrailNodes    = std::clamp(sp.maxTrailNodes, 12, 128);
-        sp.customSkinOffsetX = std::clamp(sp.customSkinOffsetX, -60.0f, 60.0f);
-        sp.customSkinOffsetY = std::clamp(sp.customSkinOffsetY, -60.0f, 60.0f);
+        if (sp.basePreset == ThemePreset::Custom) sp.basePreset = ThemePreset::Invert;
+        sp.arrowSize         = clampParam(sp.arrowSize, ParamId::ArrowSize);
+        sp.arrowOpacity      = std::clamp(sp.arrowOpacity, 0.2f, 1.0f);
+        sp.glowStrength      = std::clamp(sp.glowStrength, 0.0f, 1.0f);
+        sp.glowWidth         = std::clamp(sp.glowWidth, 0.30f, 3.00f);
+        sp.trailWidth        = clampParam(sp.trailWidth, ParamId::TrailWidth);
+        sp.trailDurationMs   = clampParam(sp.trailDurationMs, ParamId::TrailDurationMs);
+        sp.trailOpacity      = std::clamp(sp.trailOpacity, 0.05f, 1.0f);
+        sp.morphStartSpeed   = clampParam(sp.morphStartSpeed, ParamId::MorphStartSpeed);
+        sp.morphFullSpeed    = std::clamp(sp.morphFullSpeed, sp.morphStartSpeed + 120.0f,
+                                          kParamRanges[static_cast<int>(ParamId::MorphFullSpeed)].maxVal);
+        sp.morphInMs         = clampParam(sp.morphInMs, ParamId::MorphInMs);
+        sp.morphOutMs        = clampParam(sp.morphOutMs, ParamId::MorphOutMs);
+        sp.maxTrailNodes     = std::clamp(sp.maxTrailNodes, 12, 128);
+        sp.customSkinOffsetX = clampParam(sp.customSkinOffsetX, ParamId::CustomSkinOffsetX);
+        sp.customSkinOffsetY = clampParam(sp.customSkinOffsetY, ParamId::CustomSkinOffsetY);
+        sp.realInvertCursor  = (sp.invertMode != InvertMode::Off);
+        if (sp.realInvertCursor) sp.rainbowCursor = false;
     }
     cfg.hideSystemArrow = true;
     cfg.directionalRecovery = true;
+}
+
+std::string ConfigManager::VkToHotkeyName(UINT vk) {
+    if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
+    if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
+    if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(static_cast<int>(vk - VK_F1 + 1));
+    for (const auto& entry : kSpecialKeys) {
+        if (entry.vk == vk) return entry.name;
+    }
+    return {};
 }
 
 bool ConfigManager::ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT& outVk) {
@@ -1165,11 +1492,14 @@ bool ConfigManager::ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT
     std::string low = ToLower(trimmed);
     if (low == "none" || low == "off" || low == "disabled") return false;
 
-    std::stringstream ss(trimmed);
-    std::string tok;
-    while (std::getline(ss, tok, '+')) {
-        std::string t = ToLower(Trim(tok));
-        if (t.empty()) continue;
+    size_t start = 0;
+    int primaryCount = 0;
+    while (true) {
+        size_t plus = trimmed.find('+', start);
+        std::string rawTok = (plus == std::string::npos) ? trimmed.substr(start) : trimmed.substr(start, plus - start);
+        std::string t = ToLower(Trim(rawTok));
+        if (t.empty()) return false; // Reject empty segments like "Ctrl++M" or leading/trailing "+"
+
         if (t == "ctrl" || t == "control") {
             outMods |= MOD_CONTROL;
         } else if (t == "alt") {
@@ -1178,18 +1508,43 @@ bool ConfigManager::ParseHotkeySpec(const std::string& spec, UINT& outMods, UINT
             outMods |= MOD_SHIFT;
         } else if (t == "win" || t == "meta" || t == "super") {
             outMods |= MOD_WIN;
-        } else if (t.size() == 1 && ((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= '0' && t[0] <= '9'))) {
-            outVk = static_cast<UINT>(std::toupper(static_cast<unsigned char>(t[0])));
-        } else if (t.size() >= 2 && t[0] == 'f') {
-            try {
-                int fnum = std::stoi(t.substr(1));
-                if (fnum >= 1 && fnum <= 24) {
-                    outVk = static_cast<UINT>(VK_F1 + (fnum - 1));
+        } else {
+            UINT vk = 0;
+            if (t.size() == 1 && ((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= '0' && t[0] <= '9'))) {
+                vk = static_cast<UINT>(std::toupper(static_cast<unsigned char>(t[0])));
+            } else if (t.size() >= 2 && t[0] == 'f') {
+                bool allDigits = true;
+                for (size_t i = 1; i < t.size(); ++i) {
+                    if (t[i] < '0' || t[i] > '9') { allDigits = false; break; }
                 }
-            } catch (...) {}
+                if (allDigits) {
+                    try {
+                        int fnum = std::stoi(t.substr(1));
+                        if (fnum >= 1 && fnum <= 24) {
+                            vk = static_cast<UINT>(VK_F1 + (fnum - 1));
+                        }
+                    } catch (...) {}
+                }
+            } else {
+                for (const auto& entry : kSpecialKeys) {
+                    if (t == entry.lower || (entry.alias && t == entry.alias)) {
+                        vk = entry.vk;
+                        break;
+                    }
+                }
+            }
+            if (vk == 0) return false; // Strictly reject typos like "Crtl+M"!
+            if (++primaryCount > 1) return false;
+            outVk = vk;
         }
+
+        if (plus == std::string::npos) break;
+        start = plus + 1;
     }
+
     if (outVk == 0) return false;
+    const bool isFn = (outVk >= VK_F1 && outVk <= VK_F24);
+    if (outMods == 0 && !isFn) return false; // Require at least one modifier for non-F keys
     outMods |= MOD_NOREPEAT;
     return true;
 }
@@ -1212,15 +1567,21 @@ std::string ConfigManager::ColorRefToHex(COLORREF color) {
     return std::string(buf);
 }
 
-bool ConfigManager::Save() const {
+bool ConfigManager::Save(bool forceOverwrite) const {
+    if (autoSavePaused_ && !forceOverwrite) {
+        lastSaveFailed_ = true;
+        return false;
+    }
+
     auto writeAtomic = [&](const std::wstring& dstPath) -> bool {
         const std::wstring tmpPath = dstPath + L".tmp." + std::to_wstring(GetCurrentProcessId());
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
         ofs << std::fixed << std::setprecision(2);
         ofs << "{\n";
-        ofs << "  \"language\": \"" << config_.language << "\",\n";
+        ofs << "  \"language\": \"" << EscapeJsonString(config_.language) << "\",\n";
         ofs << "  \"preset\": \"" << PresetKeyName(config_.preset) << "\",\n";
+        ofs << "  \"basePreset\": \"" << PresetKeyName(config_.basePreset) << "\",\n";
         ofs << "  \"cursorStyle\": \"" << CursorStyleKeyName(config_.cursorStyle) << "\",\n";
         ofs << "  \"trailStyle\": \"" << TrailStyleKeyName(config_.trailStyle) << "\",\n";
         ofs << "  \"morphAnimation\": \"" << MorphAnimStyleKeyName(config_.morphAnimation) << "\",\n";
@@ -1252,9 +1613,11 @@ bool ConfigManager::Save() const {
         ofs << "  \"autoHardwareCursorInRemote\": " << (config_.autoHardwareCursorInRemote ? "true" : "false") << ",\n";
         ofs << "  \"remoteCursorScale\": " << config_.remoteCursorScale << ",\n";
         ofs << "  \"enableHotkeys\": " << (config_.enableHotkeys ? "true" : "false") << ",\n";
-        ofs << "  \"toggleHotkey\": \"" << config_.toggleHotkey << "\",\n";
-        ofs << "  \"settingsHotkey\": \"" << config_.settingsHotkey << "\",\n";
+        ofs << "  \"toggleHotkey\": \"" << EscapeJsonString(config_.toggleHotkey) << "\",\n";
+        ofs << "  \"settingsHotkey\": \"" << EscapeJsonString(config_.settingsHotkey) << "\",\n";
         ofs << "  \"hideTrayIcon\": " << (config_.hideTrayIcon ? "true" : "false") << ",\n";
+        ofs << "  \"capsLockIndicator\": " << (config_.capsLockIndicator ? "true" : "false") << ",\n";
+        ofs << "  \"capsLockIndicatorPos\": \"" << CapsLockPosKeyName(config_.capsLockIndicatorPos) << "\",\n";
         ofs << "  \"glowStrength\": " << config_.glowStrength << ",\n";
         ofs << "  \"glowWidth\": " << config_.glowWidth << ",\n";
         ofs << "  \"sparkParticles\": " << (config_.sparkParticles ? "true" : "false") << ",\n";
@@ -1263,7 +1626,7 @@ bool ConfigManager::Save() const {
         ofs << "  \"disabledProcesses\": [";
         for (size_t i = 0; i < config_.disabledProcesses.size(); ++i) {
             if (i > 0) ofs << ", ";
-            ofs << "\"" << config_.disabledProcesses[i] << "\"";
+            ofs << "\"" << EscapeJsonString(config_.disabledProcesses[i]) << "\"";
         }
         ofs << "],\n";
         ofs << "  \"customColor\": \"" << EscapeJsonString(config_.customColorHex) << "\",\n";
@@ -1276,6 +1639,7 @@ bool ConfigManager::Save() const {
         if (config_.savedProfile.valid) {
             const auto& sp = config_.savedProfile;
             ofs << ",\n  \"savedProfile\": {\n";
+            ofs << "    \"basePreset\": \"" << PresetKeyName(sp.basePreset) << "\",\n";
             ofs << "    \"cursorStyle\": \"" << CursorStyleKeyName(sp.cursorStyle) << "\",\n";
             ofs << "    \"trailStyle\": \"" << TrailStyleKeyName(sp.trailStyle) << "\",\n";
             ofs << "    \"morphAnimation\": \"" << MorphAnimStyleKeyName(sp.morphAnimation) << "\",\n";
@@ -1290,13 +1654,16 @@ bool ConfigManager::Save() const {
             ofs << "    \"sparkParticles\": " << (sp.sparkParticles ? "true" : "false") << ",\n";
             ofs << "    \"physicsMotionBlur\": " << (sp.physicsMotionBlur ? "true" : "false") << ",\n";
             ofs << "    \"clickPulse\": " << (sp.clickPulse ? "true" : "false") << ",\n";
+            ofs << "    \"shakeToLocate\": " << (sp.shakeToLocate ? "true" : "false") << ",\n";
             ofs << "    \"arrowSize\": " << sp.arrowSize << ",\n";
+            ofs << "    \"arrowOpacity\": " << sp.arrowOpacity << ",\n";
             ofs << "    \"glowStrength\": " << sp.glowStrength << ",\n";
             ofs << "    \"glowWidth\": " << sp.glowWidth << ",\n";
             ofs << "    \"trailWidth\": " << sp.trailWidth << ",\n";
             ofs << "    \"trailDurationMs\": " << sp.trailDurationMs << ",\n";
             ofs << "    \"trailOpacity\": " << sp.trailOpacity << ",\n";
             ofs << "    \"morphStartSpeed\": " << sp.morphStartSpeed << ",\n";
+            ofs << "    \"morphFullSpeed\": " << sp.morphFullSpeed << ",\n";
             ofs << "    \"morphInMs\": " << sp.morphInMs << ",\n";
             ofs << "    \"morphOutMs\": " << sp.morphOutMs << ",\n";
             ofs << "    \"maxTrailNodes\": " << sp.maxTrailNodes << ",\n";
@@ -1307,11 +1674,12 @@ bool ConfigManager::Save() const {
             ofs << "    \"customSkinPath\": \"" << EscapeJsonString(sp.customSkinPath) << "\",\n";
             ofs << "    \"customSkinOffsetX\": " << sp.customSkinOffsetX << ",\n";
             ofs << "    \"customSkinOffsetY\": " << sp.customSkinOffsetY << "\n";
-            ofs << "  }\n";
-        } else {
-            ofs << "\n";
+            ofs << "  }";
         }
-        ofs << "}\n";
+        for (const auto& [uk, uv] : unknownTopFields_) {
+            ofs << ",\n  \"" << EscapeJsonString(uk) << "\": " << uv;
+        }
+        ofs << "\n}\n";
         ofs.flush();
         const bool good = ofs.good();
         ofs.close();
@@ -1327,6 +1695,8 @@ bool ConfigManager::Save() const {
     };
 
     if (writeAtomic(path_)) {
+        autoSavePaused_ = false;
+        lastSaveFailed_ = false;
         return true;
     }
     const std::wstring appDataDir = GetAppDataDirectory();
@@ -1334,77 +1704,105 @@ bool ConfigManager::Save() const {
         const std::wstring fallbackPath = appDataDir + L"\\config.json";
         if (fallbackPath != path_ && writeAtomic(fallbackPath)) {
             path_ = fallbackPath;
+            autoSavePaused_ = false;
+            lastSaveFailed_ = false;
             return true;
         }
     }
+    lastSaveFailed_ = true;
     return false;
 }
 
 bool ConfigManager::PollHotReload() {
     FILETIME ft{};
     if (!GetFileLastWriteTime(path_, ft)) return false;
-    if (!hasWriteTime_ || CompareFileTime(&ft, &lastWriteTime_) != 0) {
-        if (Load()) {
-            lastWriteTime_ = ft;
-            hasWriteTime_ = true;
-            return true;
-        }
+
+    const bool changedFromLastGood = (!hasWriteTime_ || CompareFileTime(&ft, &lastWriteTime_) != 0);
+    if (!changedFromLastGood) return false;
+
+    // If this exact broken file timestamp already failed 3 brief retries, wait until the user edits it again.
+    if (hasFailedWriteTime_ && CompareFileTime(&ft, &failedWriteTime_) == 0 && hotReloadFailCount_ >= 3) {
+        return false;
+    }
+
+    if (Load()) {
+        lastWriteTime_ = ft;
+        hasWriteTime_ = true;
+        return true;
+    }
+
+    if (!hasFailedWriteTime_ || CompareFileTime(&ft, &failedWriteTime_) != 0) {
+        failedWriteTime_ = ft;
+        hasFailedWriteTime_ = true;
+        hotReloadFailCount_ = 1;
+    } else {
+        ++hotReloadFailCount_;
     }
     return false;
 }
 
-void ConfigManager::SetPreset(ThemePreset preset) {
+bool ConfigManager::SetPreset(ThemePreset preset) {
     config_.ApplyPreset(preset);
     ClampConfig(config_);
-    Save();
-    TouchWriteTime();
+    const bool ok = Save();
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
-void ConfigManager::SetCursorStyle(CursorStyle style) {
+bool ConfigManager::SetCursorStyle(CursorStyle style) {
     config_.cursorStyle = style;
     config_.SyncPresetFromValues();
-    Save();
-    TouchWriteTime();
+    const bool ok = Save();
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
-void ConfigManager::SetTrailStyle(TrailStyle style) {
+bool ConfigManager::SetTrailStyle(TrailStyle style) {
+    if (!config_.enableTrail) return true; // Subordinate trail choice is ignored while trail is disabled
     config_.trailStyle = style;
     config_.SyncPresetFromValues();
-    Save();
-    TouchWriteTime();
+    const bool ok = Save();
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
-void ConfigManager::SetMorphAnimation(MorphAnimStyle style) {
+bool ConfigManager::SetMorphAnimation(MorphAnimStyle style) {
+    if (!config_.enableMorph) return true; // Subordinate morph choice is ignored while morph is disabled
     config_.morphAnimation = style;
     config_.SyncPresetFromValues();
-    Save();
-    TouchWriteTime();
+    const bool ok = Save();
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
-void ConfigManager::SetAutoHideDelaySec(float sec) {
-    config_.autoHideDelaySec = std::clamp(sec, 0.0f, 300.0f);
-    Save();
-    TouchWriteTime();
+bool ConfigManager::SetAutoHideDelaySec(float sec) {
+    config_.autoHideDelaySec = std::clamp(sec, 0.0f, kParamRanges[static_cast<int>(ParamId::AutoHideDelaySec)].maxVal);
+    const bool ok = Save();
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
-void ConfigManager::UpdateConfig(const AppConfig& cfg, bool saveToDisk) {
+bool ConfigManager::UpdateConfig(const AppConfig& cfg, bool saveToDisk, bool forceOverwrite) {
     config_ = cfg;
     ClampConfig(config_);
     if (saveToDisk) {
-        Save();
-        TouchWriteTime();
+        const bool ok = Save(forceOverwrite);
+        if (ok) TouchWriteTime();
+        return ok;
     }
+    return true;
 }
 
-void ConfigManager::ResetToDefaults() {
+bool ConfigManager::ResetToDefaults() {
     auto lang = config_.language;
     auto saved = config_.savedProfile;
     config_ = AppConfig{};
     config_.language = std::move(lang);
     config_.savedProfile = std::move(saved);
     ClampConfig(config_);
-    Save();
-    TouchWriteTime();
+    const bool ok = Save(true);
+    if (ok) TouchWriteTime();
+    return ok;
 }
 
 } // namespace fc

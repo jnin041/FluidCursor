@@ -1,4 +1,5 @@
 #include "localization.h"
+#include "caps_indicator.h"
 #include "config.h"
 #include "cursor_guard.h"
 #include "input_wake.h"
@@ -670,12 +671,13 @@ public:
         }
 
         RegisterRawMouseInput();
-        ApplyHotkeys(configMgr_->Get());
+        ApplyLiveWindowPolicies(configMgr_->Get(), true);
 
         running_.store(true, std::memory_order_release);
         renderThread_ = std::thread(&AppController::RenderThreadMain, this);
 
-        // Consume one-shot post-UIAccess-install flag dropped by elevated installer before explorer.exe launch
+        // Consume one-shot post-UIAccess-install flags dropped by elevated installer before shell launch
+        bool expectUIAccessNotice = false;
         {
             wchar_t tmpDir[MAX_PATH]{};
             if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
@@ -683,6 +685,11 @@ public:
                 if (GetFileAttributesW(flagPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
                     DeleteFileW(flagPath.c_str());
                     openSettingsOnStart = true;
+                }
+                std::wstring expectPath = std::wstring(tmpDir) + L"FluidCursor_expect_uiaccess.flag";
+                if (GetFileAttributesW(expectPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    DeleteFileW(expectPath.c_str());
+                    expectUIAccessNotice = true;
                 }
             }
         }
@@ -699,6 +706,19 @@ public:
         if (openSettingsOnStart) {
             OpenSettingsWindow();
         }
+        if (expectUIAccessNotice && !uiAccessActive_) {
+            HWND parent = settingsUI_.IsOpen() ? settingsUI_.Handle() : hostHwnd_;
+            std::wstring diag = fc::i18n::Tr(L"FluidCursor was signed and installed to Program Files, but Windows did not grant UIAccess permission on restart.");
+            diag += L"\n\n";
+            if (!UIAccessInstaller::IsUacLuaEnabled()) {
+                diag += fc::i18n::Tr(L"Detected cause: Windows UAC (EnableLUA) is disabled in the registry. Windows does not grant TokenUIAccess while EnableLUA is 0.");
+            } else if (UIAccessInstaller::IsProcessElevated()) {
+                diag += fc::i18n::Tr(L"Detected cause: FluidCursor started with an elevated administrator token. Remove \"Run as administrator\" compatibility settings and launch normally.");
+            } else {
+                diag += fc::i18n::Tr(L"Check whether UAC is disabled, \"Run as administrator\" is checked on FluidCursor.exe, or Group Policy restricts UIAccess applications.");
+            }
+            MessageBoxW(parent, diag.c_str(), fc::i18n::Tr(L"System UI overlay did not activate"), MB_OK | MB_ICONWARNING);
+        }
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -710,6 +730,7 @@ public:
         }
 
         settingsUI_.Close();
+        capsIndicator_.Shutdown();
 
         running_.store(false, std::memory_order_release);
         SetEvent(stopEvent_);
@@ -909,10 +930,48 @@ private:
         return ok;
     }
 
-    void ApplyLiveWindowPolicies(const AppConfig& cfg) {
-        fc::i18n::Select(cfg.language);
-        ApplyHotkeys(cfg);
-        ApplyTrayVisibility(cfg);
+    void ApplyLiveWindowPolicies(const AppConfig& cfg, bool forceAll = false) {
+        const bool langChanged = forceAll || (cfg.language != appliedLang_);
+        if (langChanged) {
+            fc::i18n::Select(cfg.language);
+            appliedLang_ = cfg.language;
+            capsIndicator_.RefreshLanguage();
+        }
+
+        const bool hotkeyChanged = forceAll ||
+            (cfg.enableHotkeys != appliedEnableHotkeys_) ||
+            (cfg.toggleHotkey != appliedToggleHotkey_) ||
+            (cfg.settingsHotkey != appliedSettingsHotkey_);
+        if (hotkeyChanged) {
+            ApplyHotkeys(cfg);
+            appliedEnableHotkeys_ = cfg.enableHotkeys;
+            appliedToggleHotkey_ = cfg.toggleHotkey;
+            appliedSettingsHotkey_ = cfg.settingsHotkey;
+        }
+
+        const bool en = userEnabled_.load(std::memory_order_acquire);
+        const std::wstring tipLabel = cfg.FormatActivePresetLabel();
+        const bool trayChanged = forceAll || langChanged ||
+            (cfg.hideTrayIcon != appliedHideTray_) ||
+            (en != appliedEnabled_) ||
+            (tipLabel != appliedTrayTipLabel_);
+        if (trayChanged) {
+            ApplyTrayVisibility(cfg);
+            appliedHideTray_ = cfg.hideTrayIcon;
+            appliedEnabled_ = en;
+            appliedTrayTipLabel_ = tipLabel;
+        }
+
+        const bool capsChanged = forceAll ||
+            (cfg.capsLockIndicator != appliedCapsEnabled_) ||
+            (cfg.capsLockIndicatorPos != appliedCapsPos_) ||
+            (cfg.excludeFromCapture != appliedExcludeCap_);
+        if (capsChanged) {
+            capsIndicator_.Configure(hInstance_, cfg.capsLockIndicator, cfg.capsLockIndicatorPos, cfg.excludeFromCapture);
+            appliedCapsEnabled_ = cfg.capsLockIndicator;
+            appliedCapsPos_ = cfg.capsLockIndicatorPos;
+            appliedExcludeCap_ = cfg.excludeFromCapture;
+        }
     }
 
     void LaunchStagedUpdateAndExit() {
@@ -1242,18 +1301,22 @@ private:
 
     void ApplyTrayVisibility(const AppConfig& cfg) {
         bool en = userEnabled_.load(std::memory_order_acquire);
-        tray_.SetVisible(!cfg.hideTrayIcon, en, cfg.preset);
+        tray_.SetVisible(!cfg.hideTrayIcon, en, cfg);
         if (!cfg.hideTrayIcon) {
-            tray_.UpdateTooltip(en, cfg.preset);
+            tray_.UpdateTooltip(en, cfg);
         }
     }
 
     void SyncSettingsWindow() {
         if (!settingsUI_.IsOpen()) return;
         AppConfig cfgCopy;
+        bool saveFailed = false;
+        bool autoPaused = false;
         {
             std::lock_guard<std::mutex> lk(configMutex_);
             cfgCopy = configMgr_->Get();
+            saveFailed = configMgr_->LastSaveFailed();
+            autoPaused = configMgr_->IsAutoSavePaused();
         }
         settingsUI_.SyncFromState(
             userEnabled_.load(std::memory_order_acquire),
@@ -1261,6 +1324,8 @@ private:
             TrayUI::IsAutoStartEnabled(),
             uiAccessActive_);
         settingsUI_.SetHotkeyConflicts(toggleHotkeyConflict_, settingsHotkeyConflict_);
+        settingsUI_.SetConfigSaveState(saveFailed, autoPaused);
+        settingsUI_.SetHardwareStatus(static_cast<HwPointerStatus>(hwStatus_.load(std::memory_order_acquire)));
     }
 
     void PromptToggleUIAccess() {
@@ -1290,6 +1355,14 @@ private:
                 }
             }
         } else {
+            if (!UIAccessInstaller::IsUacLuaEnabled()) {
+                int cont = MessageBoxW(
+                    parent,
+                    fc::i18n::Tr(L"Windows UAC (EnableLUA) is currently disabled on this system. Windows refuses to grant UIAccess permission while EnableLUA is 0.\n\nEnable UAC (EnableLUA = 1) and reboot Windows first if you need system UI overlay. Continue anyway?"),
+                    fc::i18n::Tr(L"UAC disabled"),
+                    MB_YESNO | MB_ICONWARNING);
+                if (cont != IDYES) return;
+            }
             int ans = MessageBoxW(
                 parent,
                 (std::wstring(fc::i18n::Tr(L"Windows requires UIAccess permission to draw over Start, system controls and IME candidate windows.\n\n")) + fc::i18n::Tr(L"Click Yes to request administrator approval and do the following (no SDK required):\n") + fc::i18n::Tr(L"1. Update C:\\Program Files\\FluidCursor, preserve existing configuration or import portable settings.\n") + fc::i18n::Tr(L"2. Add a UIAccess manifest and create a locally trusted self-signed certificate.\n") + fc::i18n::Tr(L"3. Restart with system UI overlay (uninstall from Settings at any time).\n\nContinue?")).c_str(),
@@ -1305,20 +1378,46 @@ private:
 
     void OpenSettingsWindow() {
         AppConfig cfgCopy;
+        bool saveFailed = false;
+        bool autoPaused = false;
         {
             std::lock_guard<std::mutex> lk(configMutex_);
             cfgCopy = configMgr_->Get();
+            saveFailed = configMgr_->LastSaveFailed();
+            autoPaused = configMgr_->IsAutoSavePaused();
         }
 
         SettingsCallbacks cb{};
-        cb.onConfigChanged = [this](const AppConfig& nextCfg, bool saveToDisk) {
+        cb.onConfigChanged = [this](const AppConfig& nextCfg, bool saveToDisk) -> bool {
+            bool savedOk = true;
+            bool saveFailedNow = false;
+            bool autoPausedNow = false;
+            AppConfig clampedCopy;
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->UpdateConfig(nextCfg, saveToDisk);
+                savedOk = configMgr_->UpdateConfig(nextCfg, saveToDisk);
+                clampedCopy = configMgr_->Get();
+                saveFailedNow = configMgr_->LastSaveFailed();
+                autoPausedNow = configMgr_->IsAutoSavePaused();
             }
-            ApplyLiveWindowPolicies(nextCfg);
+            ApplyLiveWindowPolicies(clampedCopy);
+            settingsUI_.SetConfigSaveState(saveFailedNow, autoPausedNow);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
+            return savedOk;
+        };
+        cb.onRetrySave = [this](bool forceOverwrite) -> bool {
+            bool ok = false;
+            bool saveFailedNow = false;
+            bool autoPausedNow = false;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                ok = configMgr_->Save(forceOverwrite);
+                saveFailedNow = configMgr_->LastSaveFailed();
+                autoPausedNow = configMgr_->IsAutoSavePaused();
+            }
+            settingsUI_.SetConfigSaveState(saveFailedNow, autoPausedNow);
+            return ok;
         };
         cb.onEnabledChanged = [this](bool nextEnabled) {
             userEnabled_.store(nextEnabled, std::memory_order_release);
@@ -1327,7 +1426,7 @@ private:
                 std::lock_guard<std::mutex> lk(configMutex_);
                 cur = configMgr_->Get();
             }
-            ApplyTrayVisibility(cur);
+            ApplyLiveWindowPolicies(cur);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
         };
@@ -1338,7 +1437,7 @@ private:
                 configMgr_->ResetToDefaults();
                 fresh = configMgr_->Get();
             }
-            ApplyLiveWindowPolicies(fresh);
+            ApplyLiveWindowPolicies(fresh, true);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             SyncSettingsWindow();
@@ -1349,8 +1448,11 @@ private:
         cb.onRestoreCursors = []() {
             CursorGuard::EmergencyRestoreSystemCursors();
         };
-        cb.onAutoStartChanged = [](bool en) {
-            TrayUI::SetAutoStartEnabled(en);
+        cb.onAutoStartChanged = [this](bool en) {
+            if (!TrayUI::SetAutoStartEnabled(en)) {
+                // Read back real registry state so UI reverts cleanly if write failed
+                SyncSettingsWindow();
+            }
         };
         cb.onToggleUIAccess = [this]() {
             PromptToggleUIAccess();
@@ -1376,6 +1478,8 @@ private:
             uiAccessActive_,
             cb);
         settingsUI_.SetHotkeyConflicts(toggleHotkeyConflict_, settingsHotkeyConflict_);
+        settingsUI_.SetConfigSaveState(saveFailed, autoPaused);
+        settingsUI_.SetHardwareStatus(static_cast<HwPointerStatus>(hwStatus_.load(std::memory_order_acquire)));
 
         // Prompt clean redraw of overlay after Settings window opens
         configDirty_.store(true, std::memory_order_release);
@@ -1533,8 +1637,11 @@ private:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->Mutable().enableTrail = !configMgr_->Get().enableTrail;
+                configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
+                cfgForTray = configMgr_->Get();
             }
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -1542,8 +1649,11 @@ private:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->Mutable().enableMorph = !configMgr_->Get().enableMorph;
+                configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
+                cfgForTray = configMgr_->Get();
             }
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -1589,8 +1699,22 @@ private:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->Mutable().breathingEffect = !configMgr_->Get().breathingEffect;
+                configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
+                cfgForTray = configMgr_->Get();
             }
+            needTraySync = true;
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_CAPSLOCK_OSD:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                configMgr_->Mutable().capsLockIndicator = !configMgr_->Get().capsLockIndicator;
+                configMgr_->Save();
+                cfgForTray = configMgr_->Get();
+            }
+            ApplyLiveWindowPolicies(cfgForTray);
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -1610,8 +1734,11 @@ private:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
                 configMgr_->Mutable().shakeToLocate = !configMgr_->Get().shakeToLocate;
+                configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
+                cfgForTray = configMgr_->Get();
             }
+            needTraySync = true;
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
             break;
@@ -1640,6 +1767,7 @@ private:
         case CMD_TOGGLE_SPEED_COLORS:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
+                if (!configMgr_->Get().enableTrail) break;
                 configMgr_->Mutable().speedColors = !configMgr_->Get().speedColors;
                 configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
@@ -1652,6 +1780,7 @@ private:
         case CMD_TOGGLE_SLASH_EFFECT:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
+                if (!configMgr_->Get().enableTrail) break;
                 configMgr_->Mutable().slashEffect = !configMgr_->Get().slashEffect;
                 configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
@@ -1664,6 +1793,7 @@ private:
         case CMD_TOGGLE_SPARKS:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
+                if (!configMgr_->Get().enableTrail) break;
                 configMgr_->Mutable().sparkParticles = !configMgr_->Get().sparkParticles;
                 configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
@@ -1714,7 +1844,7 @@ private:
         case CMD_OPEN_CONFIG:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Save();
+                configMgr_->EnsureFileExistsForOpen();
                 cfgPathCopy = configMgr_->Path();
             }
             openConfigFile = true;
@@ -1799,7 +1929,7 @@ private:
                 std::lock_guard<std::mutex> lk(configMutex_);
                 cfgCopy = configMgr_->Get();
             }
-            ApplyLiveWindowPolicies(cfgCopy);
+            ApplyLiveWindowPolicies(cfgCopy, true);
             SyncSettingsWindow();
             return 0;
         }
@@ -2139,6 +2269,28 @@ private:
                 !activeCfg.rainbowCursor &&
                 (activeCfg.cursorStyle != CursorStyle::Native) &&
                 (activeCfg.cursorStyle != CursorStyle::CustomSkin);
+            {
+                HwPointerStatus nextHwStatus = HwPointerStatus::SoftwareNormal;
+                if (activeCfg.hardwareCursorMode || wantAutoRemote) {
+                    if (activeCfg.cursorStyle == CursorStyle::Native) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedNative;
+                    } else if (activeCfg.cursorStyle == CursorStyle::CustomSkin) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedCustomSkin;
+                    } else if (activeCfg.invertMode == InvertMode::Color) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertColor;
+                    } else if (activeCfg.invertMode == InvertMode::BW) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertBW;
+                    } else if (activeCfg.rainbowCursor) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedRainbow;
+                    } else {
+                        nextHwStatus = inRemoteSession ? HwPointerStatus::HardwareRemote : HwPointerStatus::HardwareLocal;
+                    }
+                }
+                const int prevHw = hwStatus_.exchange(static_cast<int>(nextHwStatus), std::memory_order_acq_rel);
+                if (prevHw != static_cast<int>(nextHwStatus) && hostHwnd_) {
+                    PostMessageW(hostHwnd_, WM_APP_UPDATE_TRAY, 0, 0);
+                }
+            }
 
             // Always honor the user's explicit excludeFromCapture setting ("Hide cursor in screenshots").
             // excludeFromCapture defaults to false so remote virtual displays (Apollo SudoVDA / Parsec /
@@ -2486,6 +2638,20 @@ private:
     std::unique_ptr<ConfigManager> configMgr_;
     TrayUI tray_;
     SettingsUI settingsUI_;
+    CapsLockIndicator capsIndicator_;
+
+    // Cached live window policy snapshot so slider drags never redundantly reset language/hotkeys/tray
+    std::string appliedLang_;
+    bool appliedEnableHotkeys_ = true;
+    std::string appliedToggleHotkey_;
+    std::string appliedSettingsHotkey_;
+    bool appliedHideTray_ = false;
+    bool appliedEnabled_ = true;
+    std::wstring appliedTrayTipLabel_;
+    bool appliedCapsEnabled_ = false;
+    CapsLockPos appliedCapsPos_ = CapsLockPos::BottomCenter;
+    bool appliedExcludeCap_ = false;
+    std::atomic<int> hwStatus_{ 0 };
 
     enum class StagedUpdateKind { None, PortableZip, SetupInstaller };
 

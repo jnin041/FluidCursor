@@ -20,8 +20,20 @@ class Graphics;
 
 namespace fc {
 
+enum class HwPointerStatus : int {
+    SoftwareNormal = 0,
+    HardwareLocal = 1,
+    HardwareRemote = 2,
+    SoftwareBlockedInvertColor = 3,
+    SoftwareBlockedInvertBW = 4,
+    SoftwareBlockedRainbow = 5,
+    SoftwareBlockedNative = 6,
+    SoftwareBlockedCustomSkin = 7
+};
+
 struct SettingsCallbacks {
-    std::function<void(const AppConfig& cfg, bool saveToDisk)> onConfigChanged;
+    std::function<bool(const AppConfig& cfg, bool saveToDisk)> onConfigChanged;
+    std::function<bool(bool forceOverwrite)> onRetrySave;
     std::function<void(bool enabled)> onEnabledChanged;
     std::function<void()> onResetDefaults;
     std::function<void()> onOpenConfigFile;
@@ -50,6 +62,8 @@ public:
     // Sync UI when config/enabled changes externally (hotkey, tray menu, config.json hot-reload)
     void SyncFromState(bool enabled, const AppConfig& cfg, bool autoStart, bool uiAccessActive);
     void SetHotkeyConflicts(bool toggleConflict, bool settingsConflict);
+    void SetConfigSaveState(bool saveFailed, bool autoSavePaused);
+    void SetHardwareStatus(HwPointerStatus status);
 
     void Close();
     bool IsOpen() const { return hwnd_ != nullptr && IsWindow(hwnd_); }
@@ -61,11 +75,13 @@ public:
         MasterToggle,
         CursorTile,
         TrailTile,
+        ColorModeSeg,
         ColorSwatch,
         MorphTile,
         ToggleSwitch,
         Slider,
         EngineCard,
+        CapsPosSeg,
         HotkeyPill,
         ActionButton
     };
@@ -82,12 +98,14 @@ public:
 
 private:
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK StaticInlineEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void RefreshSystemTheme();
     void ApplyWindowTheme();
     void EnsurePreviewBitmaps();
     void RebuildLayout();
+    void RecomputeHoverFromCursor();
     void Paint(HDC hdc, const RECT* dirtyRect = nullptr);
     // Optional measurement observer used by the off-screen layout regression test.
     struct TextBounds { float x, y, width, height; };
@@ -101,13 +119,19 @@ private:
     RECT LivePreviewStageRect() const;
     friend struct SettingsLayoutTest;
     void HandleClick(const HitItem& item);
-    void UpdateSliderFromX(int sliderId, int mouseX, bool saveToDisk);
+    bool UpdateSliderFromX(int sliderId, int mouseX, bool saveToDisk);
     void NudgeSlider(int sliderId, int stepDelta);
+    void BeginSliderInlineEdit(int sliderId, const RECT& badgeRect);
+    void CommitSliderInlineEdit(bool applyValue);
     void PickColor(int swatchIdx);
     bool PickCustomSkinFile();
     bool HandleHotkeyCaptureKey(WPARAM vk);
     void NotifyConfigChanged(bool saveToDisk, bool syncPreset);
     void UpdateHover(int x, int y);
+    int HitTestAt(int x, int y) const;
+    void MoveKeyboardFocus(int delta);
+    bool HandleFocusedKey(WPARAM vk);
+    void ClampScrollOffset();
     std::vector<LanguageOption> LanguageOptions() const;
     RECT LanguagePopupBounds(int width, int height);
     RECT LanguagePopupItemRect(int width, int height, size_t optionIndex);
@@ -125,19 +149,37 @@ private:
     HWND hwnd_ = nullptr;
     UINT dpi_ = 96;
     ULONG_PTR gdiplusToken_ = 0;
+    HICON cachedBigIcon_ = nullptr;
+    HICON cachedSmIcon_ = nullptr;
+    bool wndClassRegistered_ = false;
 
     bool darkMode_ = true;
+    bool minimized_ = false;
     int activeTab_ = 0; // 0 = 外观预设, 1 = 手感微调, 2 = 引擎与系统
     bool advancedMotionOpen_ = false; // Collapsible advanced tuning section on Tab 1
+    int clientHDip_ = 640;
+    int contentScrollY_ = 0;
+    int contentMaxScrollY_ = 0;
     int hoverIndex_ = -1;
     int activeSliderId_ = -1;
+    bool sliderDirtyPending_ = false;
+    int wheelAccum_ = 0;
     int pressedIndex_ = -1;
+    HitKind focusKind_ = HitKind::None;
+    int focusId_ = -1;
+    HWND inlineEditHwnd_ = nullptr;
+    int editingSliderId_ = -1;
+    WNDPROC origEditProc_ = nullptr;
+    HFONT inlineEditFont_ = nullptr;
     bool languagePopupOpen_ = false;
     int languagePopupHover_ = -1;
     int languagePopupFocus_ = 0;
     int languagePopupScroll_ = 0;
     int capturingHotkeyId_ = -1; // -1 = none, 0 = toggleHotkey, 1 = settingsHotkey
     bool hotkeyConflict_[2]{ false, false };
+    bool configSaveFailed_ = false;
+    bool configAutoSavePaused_ = false;
+    HwPointerStatus hwStatus_ = HwPointerStatus::SoftwareNormal;
     bool trackingMouse_ = false;
     bool previewTimerRunning_ = false;
 
@@ -150,6 +192,7 @@ private:
     int previewLastDemoKey_ = -1;
     bool previewPrevDown_ = false;
     std::unique_ptr<Gdiplus::Bitmap> livePreviewBmp_;
+    std::vector<uint8_t> previewOverlayBuf_;
     BackdropSnapshot previewSplitBackdrop_;
     int previewBackdropW_ = 0;
     int previewBackdropH_ = 0;
@@ -157,6 +200,8 @@ private:
 
     SettingsCallbacks callbacks_{};
     AppConfig currentCfg_{};
+    AppConfig undoCfg_{};
+    bool hasUndoCfg_ = false;
     bool currentEnabled_ = true;
     bool currentAutoStart_ = false;
     bool currentUIAccess_ = false;

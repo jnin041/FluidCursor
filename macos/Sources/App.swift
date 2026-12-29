@@ -351,8 +351,9 @@ final class FluidCore: NSObject {
         store.setLive(c)
         overlay?.setExcludeFromCapture(c.excludeFromCapture)
         tap.setHotKeysEnabled(c.enableHotkeys)
-        syncCursorHiding()
-        if paused { setPaused(false) }
+        if !paused {
+            syncCursorHiding()
+        }
     }
 
     func showTuner() {

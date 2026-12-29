@@ -55,6 +55,7 @@ enum TrayCmd : UINT {
     CMD_TOGGLE_REAL_INVERT     = 1087,
     CMD_TOGGLE_BREATHING       = 1088,
     CMD_TOGGLE_RAINBOW_CURSOR  = 1089,
+    CMD_TOGGLE_CAPSLOCK_OSD    = 1090,
     CMD_TOGGLE_SPEED_COLORS    = 1080,
     CMD_TOGGLE_SLASH_EFFECT    = 1081,
     CMD_TOGGLE_SPARKS          = 1082,
@@ -82,12 +83,12 @@ public:
     bool Initialize(HWND hostHwnd, bool visible = true);
     void Shutdown();
 
-    void SetVisible(bool visible, bool enabled, ThemePreset preset);
+    void SetVisible(bool visible, bool enabled, const AppConfig& cfg);
     bool IsVisible() const { return added_; }
 
     UpdateState updateState = UpdateState::Idle;
 
-    void UpdateTooltip(bool enabled, ThemePreset preset);
+    void UpdateTooltip(bool enabled, const AppConfig& cfg);
     HICON Icon() const { return icon_; }
     void ShowContextMenu(
         HWND hostHwnd,

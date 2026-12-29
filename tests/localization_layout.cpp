@@ -106,7 +106,22 @@ struct SettingsLayoutTest {
                     ui.currentCfg_.cpuRendering = state % 3 == 1;
                     ui.currentCfg_.hardwareCursorMode = (state % 2 != 0);
                     ui.currentCfg_.autoHardwareCursorInRemote = (state % 3 != 0);
-                    if (state == 2) {
+                    ui.currentCfg_.capsLockIndicator = (state % 2 != 0);
+                    ui.currentCfg_.capsLockIndicatorPos = static_cast<CapsLockPos>(state % 3);
+                    ui.currentCfg_.enableTrail = (state != 5);
+                    ui.currentCfg_.enableMorph = (state != 5);
+                    ui.configAutoSavePaused_ = (state == 3);
+                    ui.configSaveFailed_ = (state == 2);
+                    ui.hasUndoCfg_ = (state == 3);
+                    ui.hwStatus_ = (state == 1) ? HwPointerStatus::HardwareRemote
+                                 : (state == 2) ? HwPointerStatus::SoftwareBlockedRainbow
+                                 : (state == 3) ? HwPointerStatus::HardwareLocal
+                                 : (state == 4) ? HwPointerStatus::SoftwareBlockedCustomSkin
+                                 : (state == 5) ? HwPointerStatus::SoftwareBlockedInvertBW
+                                                : HwPointerStatus::SoftwareNormal;
+                    if (state == 1) {
+                        ui.currentCfg_.cursorStyle = CursorStyle::Native;
+                    } else if (state == 2) {
                         ui.currentCfg_.rainbowCursor = true;
                         ui.currentCfg_.invertMode = InvertMode::Off;
                         ui.currentCfg_.realInvertCursor = false;

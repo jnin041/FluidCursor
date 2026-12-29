@@ -8,6 +8,7 @@ namespace fc {
 class UIAccessInstaller {
 public:
     static bool IsProcessElevated();
+    static bool IsUacLuaEnabled();
     static bool IsInstalledInProgramFiles();
     static bool IsPathInProgramFiles(const std::wstring& path);
     static bool IsInstalledBySetup(const std::wstring& exeDir);
