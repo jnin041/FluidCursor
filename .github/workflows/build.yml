@@ -30,7 +30,9 @@ permissions:
 jobs:
   build:
     name: Build Windows x64
-    runs-on: windows-latest
+    # Pin to windows-2022 (VS 2022 / MSVC 19.44) to avoid MSVC 19.52 (VS 2026) codegen regression
+    # that hoists unguarded AVX vpxor into baseline x64 functions when inlining UCRT wmemchr (#74).
+    runs-on: windows-2022
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,6 +77,44 @@ jobs:
         shell: pwsh
         run: |
           .\build.ps1
+
+      - name: Verify x64 SSE2 baseline (no unguarded AVX/VEX in user objects)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsInstall "VC\Auxiliary\Build\vcvars64.bat"
+          $userObjs = Get-ChildItem build\*.obj | Where-Object { $_.Name -ne "compile_tiles.obj" }
+          if ($userObjs.Count -lt 10) { throw "Expected user object files in build\*.obj" }
+          # Only UCRT <wchar.h> inline wmemchr/wmemcmp AVX2 mnemonics AFTER an _Avx2WmemEnabled runtime guard are allowed.
+          # Any other VEX instruction (e.g. MSVC 19.52 hoisted vpxor) or any VEX before _Avx2WmemEnabled fails CI (#74).
+          $allowedUcrtVex = @('vpbroadcastw', 'vmovdqu', 'vpcmpeqw', 'vpmovmskb', 'vzeroupper')
+          $hits = @()
+          foreach ($obj in $userObjs) {
+            $dis = & cmd.exe /c "call `"$vcvars`" >nul 2>&1 && dumpbin /disasm `"$($obj.FullName)`""
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on $($obj.Name)" }
+            $curFn = ""
+            $sawAvxGuard = $false
+            foreach ($line in $dis) {
+              if ($line -match '^(\S.*):$') {
+                $curFn = $Matches[1]
+                $sawAvxGuard = $false
+                continue
+              }
+              if ($line -match '_Avx2WmemEnabled') { $sawAvxGuard = $true }
+              if ($line -match '^\s+[0-9A-Fa-f]+:\s+(?:[0-9A-Fa-f]{2}\s+)+(v[a-z][a-z0-9]*)\b') {
+                $mnem = $Matches[1].ToLowerInvariant()
+                if (-not $sawAvxGuard -or ($allowedUcrtVex -notcontains $mnem)) {
+                  $hits += "$($obj.Name) [$curFn]: $($line.Trim())"
+                }
+              }
+            }
+          }
+          if ($hits.Count -gt 0) {
+            Write-Error ("Found unguarded AVX/VEX instructions in user objects (breaks pre-AVX CPUs like Core 2 Quad #74):`n" + ($hits | Select-Object -First 20 | Out-String))
+            exit 1
+          }
+          Write-Host "Verified $($userObjs.Count) user object files: 0 unguarded AVX/VEX instructions (baseline x64 SSE2 clean)."
 
       - name: Test localization and text layout
         shell: pwsh

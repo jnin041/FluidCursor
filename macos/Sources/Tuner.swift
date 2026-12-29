@@ -55,7 +55,7 @@ final class TunerWindowController: NSObject, NSWindowDelegate {
                   get: { Double($0.glowStrength * 100) }, set: { $0.glowStrength = clampf(Float($1 / 100.0), 0, 1) }),
         SliderRow(key: "trailWidth", title: "拖尾粗细", min: 3, max: 32, step: 0.5, unit: " pt", decimals: 1, affectsPreset: true,
                   get: { Double($0.trailWidth) }, set: { $0.trailWidth = Float(($1 * 2).rounded() / 2) }),
-        SliderRow(key: "trailDurationMs", title: "拖尾时长", min: 60, max: 500, step: 5, unit: " ms", decimals: 0, affectsPreset: true,
+        SliderRow(key: "trailDurationMs", title: "拖尾时长", min: 60, max: 600, step: 5, unit: " ms", decimals: 0, affectsPreset: true,
                   get: { Double($0.trailDurationMs) }, set: { $0.trailDurationMs = Float($1.rounded()) }),
         SliderRow(key: "trailOpacity", title: "拖尾透明度", min: 5, max: 100, step: 1, unit: "%", decimals: 0, affectsPreset: true,
                   get: { Double($0.trailOpacity * 100) }, set: { $0.trailOpacity = clampf(Float($1 / 100.0), 0.05, 1.0) }),

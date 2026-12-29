@@ -1244,9 +1244,11 @@ bool ConfigManager::Load() {
         GetJsonString(root, "recoveryStyle", sVal)) {
         cand.morphAnimation = ParseMorphAnimStyleKey(sVal);
     } else {
-        bool legacyKeepOrient = false;
+        bool legacyKeepOrient = true;
         if (GetJsonBool(root, "keepArrowOrientation", legacyKeepOrient)) {
             cand.morphAnimation = legacyKeepOrient ? MorphAnimStyle::Grow : MorphAnimStyle::Spin;
+        } else {
+            cand.morphAnimation = MorphAnimStyle::Grow;
         }
     }
 

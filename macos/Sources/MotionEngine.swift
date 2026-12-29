@@ -436,12 +436,12 @@ final class MotionEngine {
         let targetMorph: Float
         var maxPhysTrailLen: Float = -1.0
         if cfg.physicsMotionBlur {
-            let shutterSec = clampf(cfg.trailDurationMs / 175.0, 0.25, 3.0) * 0.024
-            let physLen = Swift.max(smoothSpeed * shutterSec, frameDisp * 1.15)
-            maxPhysTrailLen = physLen
-            let physStart = Swift.max(6.0, cfg.morphStartSpeed * 0.025)
-            let physFull = Swift.max(physStart + 28.0, cfg.morphFullSpeed * 0.045)
-            targetMorph = MotionEngine.smoothStep(physStart, physFull, physLen)
+            let shutterMult = clampf(cfg.trailDurationMs / 175.0, 0.35, 3.5)
+            let trailLenSec = clampf(cfg.trailDurationMs * 0.001, 0.060, 0.600)
+            let startSpd = Swift.max(80.0, cfg.morphStartSpeed * 0.72)
+            let fullSpd = Swift.max(startSpd + 320.0, cfg.morphFullSpeed * 0.85)
+            targetMorph = MotionEngine.smoothStep(startSpd, fullSpd, smoothSpeed)
+            maxPhysTrailLen = Swift.max(smoothSpeed * trailLenSec, frameDisp * (2.6 * shutterMult))
         } else {
             targetMorph = MotionEngine.smoothStep(cfg.morphStartSpeed, cfg.morphFullSpeed, smoothSpeed)
         }

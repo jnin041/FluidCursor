@@ -95,7 +95,9 @@ $sources = @(
 
 $outExe = Join-Path $BuildDir "FluidCursor.exe"
 # Keep global /fp:precise so config.cpp std::isfinite & VBlank timing retain strict IEEE-754 guarantees.
-$optFlags = if ($DebugBuild) { "/Od /Zi /D_DEBUG /MDd" } else { "/O2 /GL /Gw /GF /DNDEBUG /MT" }
+# Avoid /GL + /LTCG and vectorized STL algorithms (_USE_STD_VECTOR_ALGORITHMS=0) to prevent MSVC 19.52+
+# (Visual Studio 2026) from hoisting unguarded AVX vpxor instructions into baseline x64 functions (#74).
+$optFlags = if ($DebugBuild) { "/Od /Zi /D_DEBUG /MDd" } else { "/O2 /Gw /GF /DNDEBUG /MT" }
 $delayLoadDlls = @(
     "gdiplus.dll",
     "comctl32.dll",
@@ -115,7 +117,7 @@ $delayLoadFlags = ($delayLoadDlls | ForEach-Object { "/DELAYLOAD:$_" }) -join " 
 $linkFlags = if ($DebugBuild) {
     "/DEBUG /SUBSYSTEM:WINDOWS $delayLoadFlags"
 } else {
-    "/LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS $delayLoadFlags"
+    "/OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS $delayLoadFlags"
 }
 
 $libs = @(
@@ -140,7 +142,7 @@ $libs = @(
 ) -join " "
 
 $stdFlag = "/std:c++23preview"
-$clCmd = "cl.exe /nologo $stdFlag /EHsc /W4 /WX- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN $optFlags /Fo`"build\\`" /Fe`"build\FluidCursor.exe`" $($sources -join ' ') build\locales.res /link $linkFlags $libs"
+$clCmd = "cl.exe /nologo $stdFlag /EHsc /W4 /WX- /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_USE_STD_VECTOR_ALGORITHMS=0 $optFlags /Fo`"build\\`" /Fe`"build\FluidCursor.exe`" $($sources -join ' ') build\locales.res /link $linkFlags $libs"
 
 $batFile = Join-Path $BuildDir "run_build.bat"
 @"
