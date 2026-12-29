@@ -162,6 +162,7 @@ private:
     double lastStepSec_ = 0.0;
     double lastMoveSec_ = 0.0;
     double lastActivitySec_ = 0.0;
+    bool lastStepIdle_ = false; // Previous StepInto reported a settled idle snapshot.
 
     float headX_ = 0.0f;
     float headY_ = 0.0f;

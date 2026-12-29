@@ -84,6 +84,7 @@ void MotionEngine::Reset(float x, float y, double nowSec, float dpiScale, Cursor
     lastStepSec_ = nowSec;
     lastMoveSec_ = nowSec - 1.0;
     lastActivitySec_ = nowSec;
+    lastStepIdle_ = false;
     smoothSpeedDip_ = 0.0f;
     smoothFrameDispDip_ = 0.0f;
     morph_ = 0.0f;
@@ -463,11 +464,14 @@ void MotionEngine::StepInto(
         std::memset(snap.quadCorners, 0, sizeof(snap.quadCorners));
         snap.nextAutoHideWakeSec = -1.0;
         snap.isIdle = true;
+        lastStepIdle_ = true;
         return;
     }
 
     // Do not spend the previous idle wait on the first frame of a new movement.
-    const bool starting = morph_ == 0.0f && lastMoveSec_ > lastStepSec_;
+    // Only a step that follows a settled idle frame is a resume: a slow continuous
+    // move can keep morph_ == 0 every frame and must not have its dt clamped.
+    const bool starting = lastStepIdle_ && lastMoveSec_ > lastStepSec_;
     float dt = static_cast<float>(std::clamp(nowSec - lastStepSec_, 0.0005, starting ? 1.0 / 60.0 : 0.05));
     lastStepSec_ = nowSec;
 
@@ -1007,6 +1011,7 @@ void MotionEngine::StepInto(
                   shakeSettled &&
                   (!showCursorShape || angleSettled) &&
                   clickDone;
+    lastStepIdle_ = snap.isIdle;
 }
 
 } // namespace fc
