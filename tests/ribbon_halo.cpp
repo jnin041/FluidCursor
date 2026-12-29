@@ -1,4 +1,4 @@
-#include "ribbon_halo_selector.h"
+#include "../src/ribbon_halo_selector.h"
 #include "../src/shaders.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>

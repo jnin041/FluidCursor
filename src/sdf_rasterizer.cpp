@@ -4,7 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include "../tests/ribbon_halo_selector.h"
+#include "ribbon_halo_selector.h"
 
 namespace fc {
 
@@ -1623,17 +1623,21 @@ void SdfRasterizer::RenderToBuffer(
                                 float rSeg = Lerp(ps.ar, ps.br, h);
                                 const float aSeg = Lerp(ps.aa, ps.ba, h);
                                 const float perpx = pax - ps.bax * h;
-                                    const float perpy = pay - ps.bay * h;
-                                    const float dRaw = std::sqrt(perpx * perpx + perpy * perpy);
-                                    const float sArc = (static_cast<float>(i) + h) * invSeg;
-                                    float phase = 0.0f;
+                                const float perpy = pay - ps.bay * h;
+                                const float dRaw = std::sqrt(perpx * perpx + perpy * perpy);
+                                const float sArc = (static_cast<float>(i) + h) * invSeg;
+                                float phase = 0.0f;
 
                                 if (slashZ > 0.0f) {
                                     blade = std::max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi, slashZ));
                                 }
                                 if (trailStyle != 2) {
                                     const float coreRadius = std::max(ps.ar, ps.br);
-                                    if (std::max(coreRadius + glowRadius + aaTrail, coreRadius + fluidPad) < dRaw) return;
+                                    if (std::max(coreRadius + glowRadius + aaTrail,
+                                                 coreRadius + fluidPad) < dRaw)
+                                    {
+                                        return;
+                                    }
                                 }
                                 if (trailStyle == 4) {
                                     const float wave = std::sin(sArc * 16.0f - timeSec * 7.5f + dRaw * invDpiSafe);
