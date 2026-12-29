@@ -61,30 +61,46 @@ int main() {
         cfg.customSkinOffsetX = -18.0f;
         cfg.customSkinOffsetY = 27.0f;
         cfg.excludeFromCapture = false;
+        cfg.invertMode = fc::InvertMode::BW;
+        cfg.realInvertCursor = true;
+        cfg.rainbowCursor = false;
         cfg.SaveCurrentToProfile();
         CHECK(cfg.savedProfile.valid);
+        CHECK(cfg.savedProfile.invertMode == fc::InvertMode::BW);
+        CHECK(!cfg.savedProfile.rainbowCursor);
 
-        // Switch to a different preset after saving profile; root config must reflect the new preset,
+        // Switch to a different preset + rainbowCursor after saving profile; root config must reflect the new settings,
         // NOT leak fields from savedProfile on reload!
         cfg.ApplyPreset(fc::ThemePreset::Obsidian);
+        cfg.rainbowCursor = true;
+        cfg.invertMode = fc::InvertMode::Off;
+        cfg.realInvertCursor = false;
         CHECK(cfg.cursorStyle == fc::CursorStyle::Classic);
         mgr.UpdateConfig(cfg, true);
 
         fc::ConfigManager mgr2(portableResolved);
         CHECK(mgr2.Load());
         CHECK(mgr2.Get().cursorStyle == fc::CursorStyle::Classic);
+        CHECK(mgr2.Get().rainbowCursor);
+        CHECK(mgr2.Get().invertMode == fc::InvertMode::Off);
+        CHECK(!mgr2.Get().realInvertCursor);
         CHECK(std::abs(mgr2.Get().customSkinOffsetX - (-18.0f)) < 0.01f);
         CHECK(std::abs(mgr2.Get().customSkinOffsetY - 27.0f) < 0.01f);
         CHECK(!mgr2.Get().excludeFromCapture);
         CHECK(mgr2.Get().savedProfile.valid);
         CHECK(mgr2.Get().savedProfile.cursorStyle == fc::CursorStyle::PaperPlane);
         CHECK(mgr2.Get().savedProfile.trailStyle == fc::TrailStyle::Neon);
+        CHECK(mgr2.Get().savedProfile.invertMode == fc::InvertMode::BW);
+        CHECK(!mgr2.Get().savedProfile.rainbowCursor);
         CHECK(std::abs(mgr2.Get().savedProfile.arrowSize - 31.0f) < 0.01f);
 
         fc::AppConfig restored = mgr2.Get();
         CHECK(restored.ApplySavedProfile());
         CHECK(restored.cursorStyle == fc::CursorStyle::PaperPlane);
         CHECK(restored.trailStyle == fc::TrailStyle::Neon);
+        CHECK(restored.invertMode == fc::InvertMode::BW);
+        CHECK(restored.realInvertCursor);
+        CHECK(!restored.rainbowCursor);
         CHECK(std::abs(restored.arrowSize - 31.0f) < 0.01f);
         CHECK(restored.customColorHex == "#112233");
 

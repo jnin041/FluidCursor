@@ -336,8 +336,13 @@ void TrayUI::ShowContextMenu(
                 CMD_TOGGLE_ENABLE_TRAIL, fc::i18n::Tr(L"Enable fluid trail"));
     AppendMenuW(fxMenu, MF_STRING | (cfg.enableMorph ? MF_CHECKED : 0),
                 CMD_TOGGLE_ENABLE_MORPH, fc::i18n::Tr(L"Enable move morph"));
-    AppendMenuW(fxMenu, MF_STRING | (cfg.realInvertCursor ? MF_CHECKED : 0),
-                CMD_TOGGLE_REAL_INVERT, fc::i18n::Tr(L"Real-time invert"));
+    const wchar_t* invLabel = (cfg.invertMode == InvertMode::BW)
+        ? fc::i18n::Tr(L"B&W invert")
+        : (cfg.invertMode == InvertMode::Color ? fc::i18n::Tr(L"Color invert") : fc::i18n::Tr(L"Real-time invert"));
+    AppendMenuW(fxMenu, MF_STRING | (cfg.invertMode != InvertMode::Off ? MF_CHECKED : 0),
+                CMD_TOGGLE_REAL_INVERT, invLabel);
+    AppendMenuW(fxMenu, MF_STRING | (cfg.rainbowCursor ? MF_CHECKED : 0),
+                CMD_TOGGLE_RAINBOW_CURSOR, fc::i18n::Tr(L"Rainbow pointer"));
     AppendMenuW(fxMenu, MF_STRING | (cfg.breathingEffect ? MF_CHECKED : 0),
                 CMD_TOGGLE_BREATHING, fc::i18n::Tr(L"Breathing glow"));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(fxMenu), fc::i18n::Tr(L"Speed effects"));

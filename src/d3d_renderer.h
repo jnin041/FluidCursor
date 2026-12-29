@@ -74,8 +74,8 @@ public:
     void SetOverlaySuspended(bool suspended);
     void RefreshOverlayTopmost();
 
-    // Shrink pooled DIBSection back to 256x256 (256 KB) when idle; optionally release idle GPU device in Hybrid mode.
-    void TrimIdleMemory(bool releaseGpuDevice = false);
+    // Shrink pooled DIBSection back to 256x256 (256 KB) and trim large GPU buffers when idle.
+    void TrimIdleMemory();
 
     // Render one frame directly into pooled 32bpp premultiplied DIBSection and commit via UpdateLayeredWindow.
     bool RenderFrame(

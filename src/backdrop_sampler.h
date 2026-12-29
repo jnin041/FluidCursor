@@ -400,15 +400,27 @@ private:
         HGDIOBJ oldBmp = nullptr;
         uint8_t* dibBits = nullptr;
 
+        auto pumpStaMessages = []() {
+            MSG m{};
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        };
+
         auto releaseMagWindow = [&]() {
             if (magWin && magApi.setCallback) {
                 magApi.setCallback(magWin, nullptr);
+            }
+            if (magWin) {
+                DestroyWindow(magWin);
+                magWin = nullptr;
             }
             if (hostWin) {
                 DestroyWindow(hostWin);
                 hostWin = nullptr;
             }
-            magWin = nullptr;
+            pumpStaMessages();
             magReady = false;
             appliedExcludeGen = 0;
             usingMagExclude_.store(false, std::memory_order_release);
@@ -532,17 +544,14 @@ private:
 
         uint64_t seq = 0;
         ULONGLONG lastCaptureMs = 0;
+        int consecutiveMagFailures = 0;
         std::shared_ptr<BackdropSnapshot> prevSnap;
         CaptureBuffer magCap{};
         magCap.bgra.reserve(static_cast<size_t>(kPatchSize) * static_cast<size_t>(kPatchSize) * 4u);
 
         for (;;) {
             // Drain any STA messages for the hidden magnifier host
-            MSG msg{};
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            pumpStaMessages();
 
             POINT pt{};
             bool excludedFromCap = false;
@@ -561,6 +570,7 @@ private:
                         releaseGdi();
                         prevSnap.reset();
                         lastCaptureMs = 0;
+                        consecutiveMagFailures = 0;
                     }
                     lk.lock();
                     if (stop_ || (enabled_ && !paused_)) break;
@@ -624,7 +634,8 @@ private:
             }
 
             if (needReset) {
-                releaseMagWindow();
+                // Only refresh GDI desktop DC & cached snapshot on display/workarea changes;
+                // do NOT destroy/recreate WC_MAGNIFIER unnecessarily (avoids Magnification.dll handle churn!).
                 releaseGdi();
                 prevSnap.reset();
             }
@@ -648,6 +659,7 @@ private:
             // entirely to save ~60 MB of Magnification/D3D11 private driver memory and ~15 threads!
             if (excludedFromCap) {
                 releaseMagWindow();
+                consecutiveMagFailures = 0;
                 if (ensureGdi()) {
                     if (BitBlt(memDC, 0, 0, capW, capH, screenDC, originX, originY, SRCCOPY)) {
                         nextSnap->originX = originX;
@@ -683,6 +695,9 @@ private:
                 RECT srcRect{ originX, originY, originX + capW, originY + capH };
                 const BOOL ok = magApi.setSource(magWin, srcRect);
                 TlsCaptureTarget() = nullptr;
+                // Drain internal STA notifications right after MagSetWindowSource so Magnification.dll
+                // releases per-frame DWM composition handles promptly.
+                pumpStaMessages();
 
                 if (ok && magCap.received && magCap.width > 0 && magCap.height > 0) {
                     nextSnap->originX = magCap.originX;
@@ -692,6 +707,10 @@ private:
                     nextSnap->seq = ++seq;
                     nextSnap->bgra = magCap.bgra;
                     captured = true;
+                    consecutiveMagFailures = 0;
+                } else if (++consecutiveMagFailures >= 3) {
+                    releaseMagWindow();
+                    consecutiveMagFailures = 0;
                 }
             }
 

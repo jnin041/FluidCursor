@@ -261,5 +261,12 @@
   "Advanced tuning": "Avançado",
   "Speed, transitions, path nodes & auto-hide": "Velocidade, transições, nós e ocultar",
   "Live preview": "Prévia ao vivo",
-  "Pointer & trail": "Ponteiro e trilha"
+  "Pointer & trail": "Ponteiro e trilha",
+  "B&W": "P&B",
+  "B&W invert": "Inversão P&B",
+  "Color": "Cor",
+  "Color invert": "Inversão cor",
+  "Controlled by rainbow pointer": "Controlado pelo ponteiro arco-íris",
+  "Rainbow": "Arco-íris",
+  "Rainbow pointer": "Ponteiro arco-íris"
 }

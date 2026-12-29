@@ -261,5 +261,12 @@
   "Advanced tuning": "Расширенные",
   "Speed, transitions, path nodes & auto-hide": "Скорость, переходы, узлы и скрытие",
   "Live preview": "Живой просмотр",
-  "Pointer & trail": "Курсор и шлейф"
+  "Pointer & trail": "Курсор и шлейф",
+  "B&W": "Ч/Б",
+  "B&W invert": "Ч/Б инверсия",
+  "Color": "Цвет",
+  "Color invert": "Цветная инверсия",
+  "Controlled by rainbow pointer": "Управляется радужным курсором",
+  "Rainbow": "Радуга",
+  "Rainbow pointer": "Радужный курсор"
 }

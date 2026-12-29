@@ -261,5 +261,12 @@
   "Advanced tuning": "Erweitert",
   "Speed, transitions, path nodes & auto-hide": "Tempo, Übergänge, Punkte & Ausblenden",
   "Live preview": "Live-Vorschau",
-  "Pointer & trail": "Zeiger & Schweif"
+  "Pointer & trail": "Zeiger & Schweif",
+  "B&W": "S/W",
+  "B&W invert": "S/W-Invertierung",
+  "Color": "Farbe",
+  "Color invert": "Farbinvertierung",
+  "Controlled by rainbow pointer": "Durch Regenbogenzeiger gesteuert",
+  "Rainbow": "Regenbogen",
+  "Rainbow pointer": "Regenbogenzeiger"
 }

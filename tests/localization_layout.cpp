@@ -106,11 +106,18 @@ struct SettingsLayoutTest {
                     ui.currentCfg_.cpuRendering = state % 3 == 1;
                     ui.currentCfg_.hardwareCursorMode = (state % 2 != 0);
                     ui.currentCfg_.autoHardwareCursorInRemote = (state % 3 != 0);
-                    if (state == 4) {
+                    if (state == 2) {
+                        ui.currentCfg_.rainbowCursor = true;
+                        ui.currentCfg_.invertMode = InvertMode::Off;
+                        ui.currentCfg_.realInvertCursor = false;
+                    } else if (state == 4) {
                         ui.currentCfg_.cursorStyle = CursorStyle::CustomSkin;
                         ui.currentCfg_.customSkinPath = "C:\\Skins\\pointer.png";
                         ui.currentCfg_.SaveCurrentToProfile();
                     } else if (state == 5) {
+                        ui.currentCfg_.invertMode = InvertMode::BW;
+                        ui.currentCfg_.realInvertCursor = true;
+                        ui.currentCfg_.rainbowCursor = false;
                         ui.currentCfg_.ClearSavedProfile();
                     }
                     ui.advancedMotionOpen_ = (state % 2 != 0);

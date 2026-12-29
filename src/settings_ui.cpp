@@ -96,7 +96,8 @@ enum ToggleId : int {
     TGL_ENABLE_TRAIL  = 14,
     TGL_ENABLE_MORPH  = 15,
     TGL_REAL_INVERT   = 16,
-    TGL_BREATHING     = 17
+    TGL_BREATHING     = 17,
+    TGL_RAINBOW_CURSOR = 18
 };
 
 enum ActionId : int {
@@ -472,6 +473,7 @@ enum class DemoPattern {
     TrailSweep,
     InvertSplit,
     BreathingRest,
+    RainbowRest,
     SpeedGradient,
     SlashWhip,
     SparkArc,
@@ -549,12 +551,30 @@ DemoSpec BuildDemoSpec(const AppConfig& baseCfg, const std::vector<SettingsUI::H
     case SettingsUI::HitKind::ToggleSwitch:
         spec.key = 500 + id;
         switch (id) {
-        case TGL_REAL_INVERT:
+        case TGL_REAL_INVERT: {
+            const InvertMode previewInv = (baseCfg.invertMode == InvertMode::BW)
+                ? InvertMode::BW
+                : InvertMode::Color;
+            spec.cfg.invertMode = previewInv;
             spec.cfg.realInvertCursor = true;
+            spec.cfg.rainbowCursor = false;
             spec.cfg.enableMorph = false;
             spec.cfg.enableTrail = false;
             spec.pattern = DemoPattern::InvertSplit;
-            spec.badge = fc::i18n::Tr(L"Real-time invert");
+            spec.badge = (previewInv == InvertMode::BW)
+                ? fc::i18n::Tr(L"B&W invert")
+                : fc::i18n::Tr(L"Color invert");
+            spec.key = 500 + id + (previewInv == InvertMode::BW ? 1000 : 0);
+            break;
+        }
+        case TGL_RAINBOW_CURSOR:
+            spec.cfg.rainbowCursor = true;
+            spec.cfg.invertMode = InvertMode::Off;
+            spec.cfg.realInvertCursor = false;
+            spec.cfg.enableMorph = false;
+            spec.cfg.enableTrail = false;
+            spec.pattern = DemoPattern::RainbowRest;
+            spec.badge = fc::i18n::Tr(L"Rainbow pointer");
             break;
         case TGL_BREATHING:
             spec.cfg.breathingEffect = true;
@@ -680,6 +700,11 @@ void EvaluateDemoPose(DemoPattern pattern, double elapsed, float w, float h, flo
     case DemoPattern::BreathingRest: {
         outX = cx;
         outY = cy;
+        break;
+    }
+    case DemoPattern::RainbowRest: {
+        outX = cx + std::sin(static_cast<float>(elapsed) * 1.15f) * (18.0f * dpiScale);
+        outY = cy + std::sin(static_cast<float>(elapsed) * 2.30f) * (6.0f * dpiScale);
         break;
     }
     case DemoPattern::ClickPulseDemo: {
@@ -1347,8 +1372,9 @@ void SettingsUI::DrawLivePreviewStage(
          spec.pattern == DemoPattern::SlashWhip ||
          spec.pattern == DemoPattern::SparkArc ||
          spec.pattern == DemoPattern::MotionBlurDash ||
-         spec.pattern == DemoPattern::BreathingRest);
-    const bool useSplitBackdrop = spec.cfg.realInvertCursor && !isGlowOrTrailDemo;
+         spec.pattern == DemoPattern::BreathingRest ||
+         spec.pattern == DemoPattern::RainbowRest);
+    const bool useSplitBackdrop = (spec.cfg.invertMode != InvertMode::Off) && !isGlowOrTrailDemo;
     // Build/refresh the synthetic BackdropSnapshot matching our exact stage background pixels
     if (previewBackdropW_ != sw || previewBackdropH_ != sh || previewBackdropSplit_ != useSplitBackdrop || !previewSplitBackdrop_.Valid()) {
         previewBackdropW_ = sw;
@@ -1360,17 +1386,22 @@ void SettingsUI::DrawLivePreviewStage(
         previewSplitBackdrop_.height = sh;
         previewSplitBackdrop_.bgra.resize(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u);
         const int splitX = sw / 2;
+        const int splitY = sh / 2;
         const int gridStep = std::max(8, S(16));
         for (int y = 0; y < sh; ++y) {
             for (int x = 0; x < sw; ++x) {
                 uint8_t r = 17, gr = 21, b = 32;
                 if (useSplitBackdrop) {
                     if (x < splitX) {
-                        r = 22; gr = 25; b = 34;
-                        if ((x % gridStep == 0) && (y % gridStep == 0)) { r = 40; gr = 46; b = 62; }
+                        // Deep cool navy (top) / deep emerald-slate (bottom): clearly distinguishes Color vs B&W invert
+                        if (y < splitY) { r = 24; gr = 36; b = 70; }
+                        else            { r = 18; gr = 44; b = 48; }
+                        if ((x % gridStep == 0) && (y % gridStep == 0)) { r = 46; gr = 62; b = 88; }
                     } else {
-                        r = 238; gr = 242; b = 248;
-                        if ((x % gridStep == 0) && (y % gridStep == 0)) { r = 208; gr = 215; b = 228; }
+                        // Bright cool sky (top) / warm peach-ivory (bottom): light luminance > 0.90
+                        if (y < splitY) { r = 224; gr = 236; b = 252; }
+                        else            { r = 250; gr = 232; b = 218; }
+                        if ((x % gridStep == 0) && (y % gridStep == 0)) { r = 198; gr = 206; b = 220; }
                     }
                 } else {
                     if ((x % gridStep == 0) && (y % gridStep == 0)) { r = 36; gr = 44; b = 62; }
@@ -1415,7 +1446,7 @@ void SettingsUI::DrawLivePreviewStage(
             const bool isNative = (spec.cfg.cursorStyle == CursorStyle::Native);
             const bool isCustom = (spec.cfg.cursorStyle == CursorStyle::CustomSkin);
             const bool sdfCursor = !isNative && !isCustom;
-            const BackdropSnapshot* invSnap = (spec.cfg.realInvertCursor && sdfCursor) ? &previewSplitBackdrop_ : nullptr;
+            const BackdropSnapshot* invSnap = (spec.cfg.invertMode != InvertMode::Off && sdfCursor) ? &previewSplitBackdrop_ : nullptr;
             previewRast_.RenderToBuffer(rt, previewSnap_, spec.cfg, sdfCursor, nullptr, invSnap);
 
             if (isCustom && previewSnap_.masterOpacity > 0.01f) {
@@ -1549,7 +1580,7 @@ void SettingsUI::EnsurePreviewBitmaps() {
     char keyBuf[640]{};
     std::snprintf(
         keyBuf, sizeof(keyBuf),
-        "%d|%s|%s|%s|%s|%s|%.2f|%.2f|%.2f|%u",
+        "%d|%s|%s|%s|%s|%s|%.2f|%.2f|%.2f|%d|%u",
         static_cast<int>(currentCfg_.preset),
         currentCfg_.customColorHex.c_str(),
         currentCfg_.customAccentHex.c_str(),
@@ -1559,6 +1590,7 @@ void SettingsUI::EnsurePreviewBitmaps() {
         currentCfg_.arrowOpacity,
         currentCfg_.glowStrength,
         currentCfg_.glowWidth,
+        currentCfg_.rainbowCursor ? 1 : 0,
         dpi_);
     if (previewCacheKey_ == keyBuf && cursorPreviews_[0] && trailPreviews_[0]) {
         return;
@@ -1725,8 +1757,9 @@ void SettingsUI::RebuildLayout() {
             add(HitKind::ColorSwatch, 2, 204 + 256, 296, 120, 44);
             add(HitKind::ColorSwatch, 3, 204 + 384, 296, 120, 44);
 
-            add(HitKind::ToggleSwitch, TGL_REAL_INVERT, 204,       352, 247, 36);
-            add(HitKind::ToggleSwitch, TGL_BREATHING,   204 + 257, 352, 247, 36);
+            add(HitKind::ToggleSwitch, TGL_REAL_INVERT,    204,       352, 162, 36);
+            add(HitKind::ToggleSwitch, TGL_RAINBOW_CURSOR, 204 + 171, 352, 162, 36);
+            add(HitKind::ToggleSwitch, TGL_BREATHING,      204 + 342, 352, 162, 36);
         }
 
         // Card 2: Trail Style & High-Speed Effects with Header Master Switch (y = 414..628)
@@ -2075,8 +2108,11 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
                 } else {
                     drawText(fc::i18n::Tr(L"Color tuning"), -1, &fCardTitle,
                         Gdiplus::RectF(Sf(204.0f), Sf(272.0f), Sf(180.0f), Sf(18.0f)), &sfLeft, &brPrimary);
-                    if (currentCfg_.realInvertCursor) {
+                    if (currentCfg_.invertMode != InvertMode::Off) {
                         drawText(fc::i18n::Tr(L"Controlled by real-time invert"), -1, &fSmall,
+                            Gdiplus::RectF(Sf(394.0f), Sf(272.0f), Sf(314.0f), Sf(18.0f)), &sfRight, &brAccent);
+                    } else if (currentCfg_.rainbowCursor) {
+                        drawText(fc::i18n::Tr(L"Controlled by rainbow pointer"), -1, &fSmall,
                             Gdiplus::RectF(Sf(394.0f), Sf(272.0f), Sf(314.0f), Sf(18.0f)), &sfRight, &brAccent);
                     }
                 }
@@ -2156,8 +2192,9 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
             case TGL_HIDE_TRAY:    return currentCfg_.hideTrayIcon;
             case TGL_ENABLE_TRAIL: return currentCfg_.enableTrail;
             case TGL_ENABLE_MORPH: return currentCfg_.enableMorph;
-            case TGL_REAL_INVERT:  return currentCfg_.realInvertCursor;
-            case TGL_BREATHING:    return currentCfg_.breathingEffect;
+            case TGL_REAL_INVERT:    return currentCfg_.invertMode != InvertMode::Off;
+            case TGL_RAINBOW_CURSOR: return currentCfg_.rainbowCursor;
+            case TGL_BREATHING:      return currentCfg_.breathingEffect;
             default: return false;
             }
         };
@@ -2179,8 +2216,9 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
             case TGL_HIDE_TRAY:    return fc::i18n::Tr(L"Hide tray icon");
             case TGL_ENABLE_TRAIL: return fc::i18n::Tr(L"Enable fluid trail");
             case TGL_ENABLE_MORPH: return fc::i18n::Tr(L"Enable move morph");
-            case TGL_REAL_INVERT:  return fc::i18n::Tr(L"Real-time invert");
-            case TGL_BREATHING:    return fc::i18n::Tr(L"Breathing glow");
+            case TGL_REAL_INVERT:    return fc::i18n::Tr(L"Invert");
+            case TGL_RAINBOW_CURSOR: return fc::i18n::Tr(L"Rainbow pointer");
+            case TGL_BREATHING:      return fc::i18n::Tr(L"Breathing glow");
             default: return L"";
             }
         };
@@ -2293,9 +2331,11 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
             case HitKind::ColorSwatch: {
                 const bool isGradSwatch = (item.id == 2);
                 const bool gradOn = isGradSwatch && !currentCfg_.customGlowColor2Hex.empty();
-                const bool ptrInverted = (item.id == 0 && currentCfg_.realInvertCursor);
+                const bool ptrInverted = (item.id == 0 && currentCfg_.invertMode != InvertMode::Off);
+                const bool ptrRainbow = (item.id == 0 && !ptrInverted && currentCfg_.rainbowCursor);
+                const bool ptrAuto = ptrInverted || ptrRainbow;
                 Gdiplus::SolidBrush bg(isHover ? pal.tileHover : pal.tileBg);
-                Gdiplus::Pen bd(gradOn ? pal.accentBorder : (isHover ? pal.accentBorder : pal.tileBorder), 1.0f);
+                Gdiplus::Pen bd((gradOn || ptrAuto) ? pal.accentBorder : (isHover ? pal.accentBorder : pal.tileBorder), 1.0f);
                 FillRoundRect(g, bg, x, y, w, h, Sf(8.0f));
                 DrawRoundRect(g, bd, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, Sf(8.0f));
 
@@ -2330,12 +2370,37 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
                 float sx = x + Sf(9.0f);
                 float sy = y + (h - d) * 0.5f;
                 if (ptrInverted) {
-                    // Half-black / half-white circle clearly showing real-time background inversion
-                    Gdiplus::SolidBrush darkHalf(Gdiplus::Color(255, 22, 26, 34));
-                    Gdiplus::SolidBrush lightHalf(Gdiplus::Color(255, 244, 247, 252));
-                    g.FillPie(&darkHalf, sx, sy, d, d, 135.0f, 180.0f);
-                    g.FillPie(&lightHalf, sx, sy, d, d, 315.0f, 180.0f);
+                    if (currentCfg_.invertMode == InvertMode::BW) {
+                        // Crisp pure black / pure white split circle for monochrome B&W invert
+                        Gdiplus::SolidBrush darkHalf(Gdiplus::Color(255, 18, 22, 28));
+                        Gdiplus::SolidBrush lightHalf(Gdiplus::Color(255, 248, 250, 254));
+                        g.FillPie(&darkHalf, sx, sy, d, d, 135.0f, 180.0f);
+                        g.FillPie(&lightHalf, sx, sy, d, d, 315.0f, 180.0f);
+                    } else {
+                        // Complementary blue / coral-amber split circle for full-color invert
+                        Gdiplus::SolidBrush coolHalf(Gdiplus::Color(255, 42, 132, 235));
+                        Gdiplus::SolidBrush warmHalf(Gdiplus::Color(255, 248, 174, 72));
+                        g.FillPie(&coolHalf, sx, sy, d, d, 135.0f, 180.0f);
+                        g.FillPie(&warmHalf, sx, sy, d, d, 315.0f, 180.0f);
+                    }
                     Gdiplus::Pen swBd(pal.accentBorder, 1.0f);
+                    g.DrawEllipse(&swBd, sx, sy, d, d);
+                } else if (ptrRainbow) {
+                    Gdiplus::LinearGradientBrush rainBr(
+                        Gdiplus::PointF(sx, sy),
+                        Gdiplus::PointF(sx + d, sy + d),
+                        Gdiplus::Color(255, 56, 189, 248),
+                        Gdiplus::Color(255, 251, 146, 60));
+                    Gdiplus::Color cols[4] = {
+                        Gdiplus::Color(255, 56, 189, 248),
+                        Gdiplus::Color(255, 168, 85, 247),
+                        Gdiplus::Color(255, 244, 114, 182),
+                        Gdiplus::Color(255, 250, 204, 21)
+                    };
+                    Gdiplus::REAL pos[4] = { 0.0f, 0.36f, 0.70f, 1.0f };
+                    rainBr.SetInterpolationColors(cols, pos, 4);
+                    g.FillEllipse(&rainBr, sx, sy, d, d);
+                    Gdiplus::Pen swBd(Gdiplus::Color(190, 255, 255, 255), 1.0f);
                     g.DrawEllipse(&swBd, sx, sy, d, d);
                 } else if (isGradSwatch && !gradOn) {
                     Gdiplus::Pen dashBd(pal.textMuted, Sf(1.2f));
@@ -2364,12 +2429,21 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
                 const float botY = (h < Sf(38.0f)) ? (y + Sf(16.0f)) : (y + Sf(21.0f));
                 const float lineH = (h < Sf(38.0f)) ? Sf(15.0f) : Sf(17.0f);
                 drawText(tag, -1, &fSmall,
-                    Gdiplus::RectF(textX, topY, topW, lineH), &sfLeft, ptrInverted ? &brSecondary : &brPrimary);
-                std::wstring valTxt = ptrInverted
-                    ? std::wstring(fc::i18n::Tr(L"Invert"))
-                    : ((isGradSwatch && !gradOn) ? std::wstring(fc::i18n::Tr(L"Off")) : Utf8ToWide(hexStr));
-                const Gdiplus::Font* valFont = (ptrInverted || (isGradSwatch && !gradOn)) ? &fSmall : &fMono;
-                const Gdiplus::Brush* valBr = ptrInverted ? &brAccent : ((isGradSwatch && !gradOn) ? &brMuted : &brSecondary);
+                    Gdiplus::RectF(textX, topY, topW, lineH), &sfLeft, ptrAuto ? &brSecondary : &brPrimary);
+                std::wstring valTxt;
+                if (ptrInverted) {
+                    valTxt = (currentCfg_.invertMode == InvertMode::BW)
+                        ? fc::i18n::Tr(L"B&W")
+                        : fc::i18n::Tr(L"Color");
+                } else if (ptrRainbow) {
+                    valTxt = fc::i18n::Tr(L"Rainbow");
+                } else if (isGradSwatch && !gradOn) {
+                    valTxt = fc::i18n::Tr(L"Off");
+                } else {
+                    valTxt = Utf8ToWide(hexStr);
+                }
+                const Gdiplus::Font* valFont = (ptrAuto || (isGradSwatch && !gradOn)) ? &fSmall : &fMono;
+                const Gdiplus::Brush* valBr = ptrAuto ? &brAccent : ((isGradSwatch && !gradOn) ? &brMuted : &brSecondary);
                 drawText(valTxt.c_str(), -1, valFont,
                     Gdiplus::RectF(textX, botY, w - Sf(40.0f), Sf(16.0f)), &sfLeft, valBr);
 
@@ -2415,6 +2489,36 @@ void SettingsUI::PaintCanvas(HDC hdc, int W, int H, const TextAudit& audit) {
             }
 
             case HitKind::ToggleSwitch: {
+                if (item.id == TGL_REAL_INVERT) {
+                    const InvertMode im = currentCfg_.invertMode;
+                    const bool active = (im != InvertMode::Off);
+                    Gdiplus::SolidBrush bg(isHover ? pal.tileHover : pal.tileBg);
+                    Gdiplus::Pen bd(active ? pal.accentBorder : (isHover ? pal.tileBorder : pal.cardBorder),
+                                    active ? Sf(1.1f) : 1.0f);
+                    FillRoundRect(g, bg, x, y, w, h, Sf(8.0f));
+                    DrawRoundRect(g, bd, x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, Sf(8.0f));
+
+                    const float pillW = Sf(58.0f);
+                    const float pillH = Sf(22.0f);
+                    const float pillX = x + w - pillW - Sf(8.0f);
+                    const float pillY = y + (h - pillH) * 0.5f;
+
+                    drawText(fc::i18n::Tr(L"Invert"), -1, &fBody,
+                        Gdiplus::RectF(x + Sf(10.0f), y, pillX - (x + Sf(14.0f)), h), &sfLeft, &brPrimary);
+
+                    const wchar_t* modeLbl = (im == InvertMode::BW)
+                        ? fc::i18n::Tr(L"B&W")
+                        : (im == InvertMode::Color ? fc::i18n::Tr(L"Color") : fc::i18n::Tr(L"Off"));
+                    Gdiplus::SolidBrush pBg(active ? pal.accent : (isHover ? pal.tileBorder : pal.toggleOffBg));
+                    FillRoundRect(g, pBg, pillX, pillY, pillW, pillH, pillH * 0.5f);
+                    const Gdiplus::Color activeTxtC = darkMode_
+                        ? Gdiplus::Color(255, 12, 18, 28)
+                        : Gdiplus::Color(255, 255, 255, 255);
+                    Gdiplus::SolidBrush pTxt(active ? activeTxtC : pal.textSecondary);
+                    drawText(modeLbl, -1, &fMicro,
+                        Gdiplus::RectF(pillX + Sf(3.0f), pillY, pillW - Sf(6.0f), pillH), &sfCenter, &pTxt);
+                    break;
+                }
                 const bool on = toggleValue(item.id);
                 const bool subDim = (!currentCfg_.enableTrail &&
                     (item.id == TGL_SPEED_COLORS || item.id == TGL_SLASH_EFFECT || item.id == TGL_SPARKS));
@@ -2814,7 +2918,9 @@ void SettingsUI::PickColor(int swatchIdx) {
     std::string hex = ConfigManager::ColorRefToHex(cc.rgbResult);
     if (swatchIdx == 0) {
         currentCfg_.customColorHex = hex;
+        currentCfg_.invertMode = InvertMode::Off;
         currentCfg_.realInvertCursor = false; // Explicitly picking a pointer fill color disables real-time invert
+        currentCfg_.rainbowCursor = false;    // and rainbow pointer color cycling
     } else if (swatchIdx == 1) {
         currentCfg_.customAccentHex = hex;
     } else if (swatchIdx == 2) {
@@ -3064,7 +3170,28 @@ void SettingsUI::HandleClick(const HitItem& item) {
         case TGL_HIDE_TRAY:    currentCfg_.hideTrayIcon = !currentCfg_.hideTrayIcon; break;
         case TGL_ENABLE_TRAIL: currentCfg_.enableTrail = !currentCfg_.enableTrail; break;
         case TGL_ENABLE_MORPH: currentCfg_.enableMorph = !currentCfg_.enableMorph; break;
-        case TGL_REAL_INVERT:  currentCfg_.realInvertCursor = !currentCfg_.realInvertCursor; affectsPreset = true; break;
+        case TGL_REAL_INVERT:
+            if (currentCfg_.invertMode == InvertMode::Off) {
+                currentCfg_.invertMode = InvertMode::Color;
+            } else if (currentCfg_.invertMode == InvertMode::Color) {
+                currentCfg_.invertMode = InvertMode::BW;
+            } else {
+                currentCfg_.invertMode = InvertMode::Off;
+            }
+            currentCfg_.realInvertCursor = (currentCfg_.invertMode != InvertMode::Off);
+            if (currentCfg_.realInvertCursor) {
+                currentCfg_.rainbowCursor = false;
+            }
+            affectsPreset = true;
+            break;
+        case TGL_RAINBOW_CURSOR:
+            currentCfg_.rainbowCursor = !currentCfg_.rainbowCursor;
+            if (currentCfg_.rainbowCursor) {
+                currentCfg_.invertMode = InvertMode::Off;
+                currentCfg_.realInvertCursor = false;
+            }
+            affectsPreset = true;
+            break;
         case TGL_BREATHING:    currentCfg_.breathingEffect = !currentCfg_.breathingEffect; break;
         case TGL_AUTOSTART:
             currentAutoStart_ = !currentAutoStart_;

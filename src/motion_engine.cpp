@@ -986,7 +986,7 @@ void MotionEngine::StepInto(
     snap.nextAutoHideWakeSec = nextAutoHideWakeSec;
 
     bool animatedShape = showCursorShape && (IsAnimatedCursorShape(currShape_) || IsAnimatedCursorShape(prevShape_));
-    if (cfg.breathingEffect && snap.masterOpacity > 0.01f) {
+    if ((cfg.breathingEffect || (cfg.rainbowCursor && !cfg.realInvertCursor && showCursorShape)) && snap.masterOpacity > 0.01f) {
         animatedShape = true;
     }
     bool angleSettled = std::abs(WrapAngleDelta(kRestAngleRad, renderAngle_)) < 0.004f;

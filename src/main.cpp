@@ -1550,8 +1550,34 @@ private:
         case CMD_TOGGLE_REAL_INVERT:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->Mutable().realInvertCursor = !configMgr_->Get().realInvertCursor;
-                configMgr_->Mutable().SyncPresetFromValues();
+                auto& m = configMgr_->Mutable();
+                if (m.invertMode == InvertMode::Off) {
+                    m.invertMode = InvertMode::Color;
+                } else if (m.invertMode == InvertMode::Color) {
+                    m.invertMode = InvertMode::BW;
+                } else {
+                    m.invertMode = InvertMode::Off;
+                }
+                m.realInvertCursor = (m.invertMode != InvertMode::Off);
+                if (m.realInvertCursor) m.rainbowCursor = false;
+                m.SyncPresetFromValues();
+                configMgr_->Save();
+                cfgForTray = configMgr_->Get();
+            }
+            needTraySync = true;
+            configDirty_.store(true, std::memory_order_release);
+            SetEvent(wakeEvent_);
+            break;
+        case CMD_TOGGLE_RAINBOW_CURSOR:
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                auto& m = configMgr_->Mutable();
+                m.rainbowCursor = !m.rainbowCursor;
+                if (m.rainbowCursor) {
+                    m.invertMode = InvertMode::Off;
+                    m.realInvertCursor = false;
+                }
+                m.SyncPresetFromValues();
                 configMgr_->Save();
                 cfgForTray = configMgr_->Get();
             }
@@ -1973,6 +1999,7 @@ private:
             return;
         }
         backdropSampler.SetExcludedWindows(renderer.GetOverlayWindows());
+        size_t lastExcludedOverlayCount = renderer.GetOverlayWindows().size();
         cursorGuard.SetMagInitProvider([&backdropSampler]() {
             return backdropSampler.EnsureMagInitialized();
         });
@@ -1997,7 +2024,6 @@ private:
         bool pendingCfgSignal = false;
         ULONGLONG idleSinceMs = 0;
         bool idleTrimmed = false;
-        bool deepIdleTrimmed = false;
         int consecutiveSubmitFailures = 0;
 
         bool hasBuiltHwKey = false;
@@ -2110,6 +2136,7 @@ private:
             const bool preferHardware =
                 (activeCfg.hardwareCursorMode || wantAutoRemote) &&
                 !activeCfg.realInvertCursor &&
+                !activeCfg.rainbowCursor &&
                 (activeCfg.cursorStyle != CursorStyle::Native) &&
                 (activeCfg.cursorStyle != CursorStyle::CustomSkin);
 
@@ -2200,6 +2227,8 @@ private:
                 std::array<POINT, CursorGuard::kSlotCount> newHotspots{};
                 if (renderer.BuildCustomHardwareCursors(activeCfg, fallbackScale, newCursors, newHotspots)) {
                     cursorGuard.SetCustomHardwareCursors(newCursors, newHotspots);
+                    builtHwKey = MakeHardwareCursorKey(activeCfg, fallbackScale);
+                    hasBuiltHwKey = true;
                     guard = cursorGuard.Update(
                         effectiveEnabled,
                         wantHideCursors,
@@ -2260,15 +2289,11 @@ private:
                     }
                     idleSinceMs = 0;
                     idleTrimmed = false;
-                    deepIdleTrimmed = false;
                 } else {
                     if (idleSinceMs == 0) idleSinceMs = tickMs;
                     else if (!idleTrimmed && (tickMs - idleSinceMs >= 5000)) {
-                        renderer.TrimIdleMemory(false);
+                        renderer.TrimIdleMemory();
                         idleTrimmed = true;
-                    } else if (!deepIdleTrimmed && (tickMs - idleSinceMs >= 25000)) {
-                        renderer.TrimIdleMemory(true);
-                        deepIdleTrimmed = true;
                     }
                 }
 
@@ -2364,7 +2389,6 @@ private:
             if (!frameSnap.isIdle || needFinalStaticFrame) {
                 idleSinceMs = 0;
                 idleTrimmed = false;
-                deepIdleTrimmed = false;
                 const bool mustSubmit = frameSnap.isIdle || needFinalStaticFrame || (frameSnap.masterOpacity <= 0.002f);
                 // The breathing cursor aura must only paint when our cursor is actually
                 // displayed (software overlay or custom hardware cursor). During TrailOnly
@@ -2375,6 +2399,10 @@ private:
                     frameCfg.breathingEffect = false;
                 }
                 bool submitted = renderer.RenderFrame(frameSnap, frameCfg, showCursorShape, true, mustSubmit, backdropSnap.get());
+                if (renderer.GetOverlayWindows().size() != lastExcludedOverlayCount) {
+                    lastExcludedOverlayCount = renderer.GetOverlayWindows().size();
+                    backdropSampler.SetExcludedWindows(renderer.GetOverlayWindows());
+                }
                 if (submitted) {
                     needFinalStaticFrame = false;
                     consecutiveSubmitFailures = 0;
@@ -2390,7 +2418,7 @@ private:
                         WaitBoundedSec(frameTimer, 0.002);
                     } else {
                         const bool onlySlowRestAnim =
-                            (activeCfg.breathingEffect || animatedSkin) &&
+                            (activeCfg.breathingEffect || activeCfg.rainbowCursor || animatedSkin) &&
                             frameSnap.trail.empty() &&
                             frameSnap.sparks.empty() &&
                             frameSnap.morph <= 0.001f &&
@@ -2414,11 +2442,8 @@ private:
                 if (idleSinceMs == 0) {
                     idleSinceMs = tickMs;
                 } else if (!idleTrimmed && (tickMs - idleSinceMs >= 5000)) {
-                    renderer.TrimIdleMemory(false);
+                    renderer.TrimIdleMemory();
                     idleTrimmed = true;
-                } else if (!deepIdleTrimmed && activeCfg.cpuRendering && (tickMs - idleSinceMs >= 30000)) {
-                    renderer.TrimIdleMemory(true);
-                    deepIdleTrimmed = true;
                 }
 
                 DWORD timeoutMs = (cursorGuard.CurrentSlotMode() == HardwareSlotMode::CustomHardware) ? 1000u : 150u;

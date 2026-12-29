@@ -428,6 +428,21 @@ std::string MorphAnimStyleKeyName(MorphAnimStyle style) {
     return "grow";
 }
 
+InvertMode ParseInvertModeKey(const std::string& raw) {
+    std::string k = ToLower(Trim(raw));
+    if (k == "bw" || k == "monochrome" || k == "blackwhite" || k == "mono") return InvertMode::BW;
+    if (k == "color" || k == "rgb" || k == "full" || k == "on" || k == "true") return InvertMode::Color;
+    return InvertMode::Off;
+}
+
+const char* InvertModeKeyName(InvertMode m) {
+    switch (m) {
+    case InvertMode::Color: return "color";
+    case InvertMode::BW:    return "bw";
+    default:                return "off";
+    }
+}
+
 MorphAnimStyle ParseMorphAnimStyleKey(const std::string& key) {
     std::string k = ToLower(Trim(key));
     if (k == "spin" || k == "rotate" || k == "classic") return MorphAnimStyle::Spin;
@@ -718,6 +733,8 @@ AppConfig MakePresetTemplate(ThemePreset p) {
     case ThemePreset::Custom:
         break;
     }
+    t.invertMode = t.realInvertCursor ? InvertMode::Color : InvertMode::Off;
+    t.rainbowCursor = false;
     return t;
 }
 
@@ -729,6 +746,8 @@ bool MatchesPresetTemplate(const AppConfig& cfg, ThemePreset p) {
            cfg.enableTrail == ref.enableTrail &&
            cfg.enableMorph == ref.enableMorph &&
            cfg.realInvertCursor == ref.realInvertCursor &&
+           cfg.invertMode == ref.invertMode &&
+           cfg.rainbowCursor == ref.rainbowCursor &&
            cfg.breathingEffect == ref.breathingEffect &&
            cfg.speedColors == ref.speedColors &&
            cfg.slashEffect == ref.slashEffect &&
@@ -765,6 +784,8 @@ void AppConfig::ApplyPreset(ThemePreset p) {
     enableTrail       = ref.enableTrail;
     enableMorph       = ref.enableMorph;
     realInvertCursor  = ref.realInvertCursor;
+    invertMode        = ref.invertMode;
+    rainbowCursor     = ref.rainbowCursor;
     breathingEffect   = ref.breathingEffect;
     speedColors       = ref.speedColors;
     slashEffect       = ref.slashEffect;
@@ -815,7 +836,9 @@ void AppConfig::SaveCurrentToProfile() {
     sp.morphAnimation = morphAnimation;
     sp.enableTrail = enableTrail;
     sp.enableMorph = enableMorph;
-    sp.realInvertCursor = realInvertCursor;
+    sp.realInvertCursor = (invertMode != InvertMode::Off);
+    sp.invertMode = invertMode;
+    sp.rainbowCursor = rainbowCursor;
     sp.breathingEffect = breathingEffect;
     sp.speedColors = speedColors;
     sp.slashEffect = slashEffect;
@@ -849,7 +872,9 @@ bool AppConfig::ApplySavedProfile() {
     morphAnimation = savedProfile.morphAnimation;
     enableTrail = savedProfile.enableTrail;
     enableMorph = savedProfile.enableMorph;
-    realInvertCursor = savedProfile.realInvertCursor;
+    invertMode = savedProfile.invertMode;
+    realInvertCursor = (invertMode != InvertMode::Off);
+    rainbowCursor = savedProfile.rainbowCursor && !realInvertCursor;
     breathingEffect = savedProfile.breathingEffect;
     speedColors = savedProfile.speedColors;
     slashEffect = savedProfile.slashEffect;
@@ -990,6 +1015,17 @@ bool ConfigManager::Load() {
     if (!ExtractJsonBool(content, "realInvertCursor", config_.realInvertCursor)) {
         config_.realInvertCursor = (config_.preset == ThemePreset::Invert);
     }
+    std::string invertModeStr;
+    if (ExtractJsonString(content, "invertMode", invertModeStr)) {
+        config_.invertMode = ParseInvertModeKey(invertModeStr);
+        config_.realInvertCursor = (config_.invertMode != InvertMode::Off);
+    } else {
+        config_.invertMode = config_.realInvertCursor ? InvertMode::Color : InvertMode::Off;
+    }
+    ExtractJsonBool(content, "rainbowCursor", config_.rainbowCursor);
+    if (config_.realInvertCursor) {
+        config_.rainbowCursor = false;
+    }
     ExtractJsonBool(content, "breathingEffect", config_.breathingEffect);
     ExtractJsonBool(content, "pauseInFullscreen", config_.pauseInFullscreen);
     ExtractJsonBool(content, "clickPulse", config_.clickPulse);
@@ -1039,6 +1075,14 @@ bool ConfigManager::Load() {
         ExtractJsonBool(savedProfileJson, "enableTrail", sp.enableTrail);
         ExtractJsonBool(savedProfileJson, "enableMorph", sp.enableMorph);
         ExtractJsonBool(savedProfileJson, "realInvertCursor", sp.realInvertCursor);
+        if (ExtractJsonString(savedProfileJson, "invertMode", spStr)) {
+            sp.invertMode = ParseInvertModeKey(spStr);
+            sp.realInvertCursor = (sp.invertMode != InvertMode::Off);
+        } else {
+            sp.invertMode = sp.realInvertCursor ? InvertMode::Color : InvertMode::Off;
+        }
+        ExtractJsonBool(savedProfileJson, "rainbowCursor", sp.rainbowCursor);
+        if (sp.realInvertCursor) sp.rainbowCursor = false;
         ExtractJsonBool(savedProfileJson, "breathingEffect", sp.breathingEffect);
         ExtractJsonBool(savedProfileJson, "speedColors", sp.speedColors);
         ExtractJsonBool(savedProfileJson, "slashEffect", sp.slashEffect);
@@ -1193,7 +1237,9 @@ bool ConfigManager::Save() const {
         ofs << "  \"morphOutMs\": " << config_.morphOutMs << ",\n";
         ofs << "  \"enableTrail\": " << (config_.enableTrail ? "true" : "false") << ",\n";
         ofs << "  \"enableMorph\": " << (config_.enableMorph ? "true" : "false") << ",\n";
-        ofs << "  \"realInvertCursor\": " << (config_.realInvertCursor ? "true" : "false") << ",\n";
+        ofs << "  \"realInvertCursor\": " << ((config_.invertMode != InvertMode::Off) ? "true" : "false") << ",\n";
+        ofs << "  \"invertMode\": \"" << InvertModeKeyName(config_.invertMode) << "\",\n";
+        ofs << "  \"rainbowCursor\": " << (config_.rainbowCursor ? "true" : "false") << ",\n";
         ofs << "  \"breathingEffect\": " << (config_.breathingEffect ? "true" : "false") << ",\n";
         ofs << "  \"pauseInFullscreen\": " << (config_.pauseInFullscreen ? "true" : "false") << ",\n";
         ofs << "  \"clickPulse\": " << (config_.clickPulse ? "true" : "false") << ",\n";
@@ -1235,7 +1281,9 @@ bool ConfigManager::Save() const {
             ofs << "    \"morphAnimation\": \"" << MorphAnimStyleKeyName(sp.morphAnimation) << "\",\n";
             ofs << "    \"enableTrail\": " << (sp.enableTrail ? "true" : "false") << ",\n";
             ofs << "    \"enableMorph\": " << (sp.enableMorph ? "true" : "false") << ",\n";
-            ofs << "    \"realInvertCursor\": " << (sp.realInvertCursor ? "true" : "false") << ",\n";
+            ofs << "    \"realInvertCursor\": " << ((sp.invertMode != InvertMode::Off) ? "true" : "false") << ",\n";
+            ofs << "    \"invertMode\": \"" << InvertModeKeyName(sp.invertMode) << "\",\n";
+            ofs << "    \"rainbowCursor\": " << (sp.rainbowCursor ? "true" : "false") << ",\n";
             ofs << "    \"breathingEffect\": " << (sp.breathingEffect ? "true" : "false") << ",\n";
             ofs << "    \"speedColors\": " << (sp.speedColors ? "true" : "false") << ",\n";
             ofs << "    \"slashEffect\": " << (sp.slashEffect ? "true" : "false") << ",\n";

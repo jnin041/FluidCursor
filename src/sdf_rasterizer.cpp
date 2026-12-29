@@ -1124,22 +1124,34 @@ void SdfRasterizer::RenderToBuffer(
     }
 
     const ThemeColors& theme = ResolveThemeCached(cfg);
-    const bool useBackdropInvert = cfg.realInvertCursor && showArrow && backdrop && backdrop->Valid();
-    // Compute a single cursor-coherent mid-gray contrast polarity once per frame so subtle
-    // 50%-gray / dithered backgrounds never flip pixel-by-pixel between white and black (moire).
+    const InvertMode effectiveInvertMode =
+        (cfg.invertMode != InvertMode::Off) ? cfg.invertMode
+        : (cfg.realInvertCursor ? InvertMode::Color : InvertMode::Off);
+    const bool useBackdropInvert = (effectiveInvertMode != InvertMode::Off) && showArrow && backdrop && backdrop->Valid();
+    const bool isBwInvert = useBackdropInvert && (effectiveInvertMode == InvertMode::BW);
+    const bool useRainbowCursor = cfg.rainbowCursor && !useBackdropInvert && (effectiveInvertMode == InvertMode::Off);
+    // Compute a single cursor-coherent 9-point area-averaged luminance once per frame:
+    // - In Color invert mode: stabilizes 50%-gray / dithered backgrounds without moire.
+    // - In B&W invert mode: picks crisp pure white or pure black for the whole pointer with zero color jitter.
     float headMidGrayTarget = 0.96f;
+    bool bwLightOnDark = true;
     if (useBackdropInvert) {
         const int hxs = static_cast<int>(std::lround(snap.headX));
         const int hys = static_cast<int>(std::lround(snap.headY));
-        const int d = std::max(3, static_cast<int>(std::lround(6.0f * snap.dpiScale)));
+        const int d = std::max(4, static_cast<int>(std::lround((isBwInvert ? 9.0f : 6.0f) * snap.dpiScale)));
         float sumLuma = 0.0f;
-        const int offsets[5][2] = { { 0, 0 }, { -d, 0 }, { d, 0 }, { 0, -d }, { 0, d } };
+        const int offsets[9][2] = {
+            { 0, 0 }, { -d, 0 }, { d, 0 }, { 0, -d }, { 0, d },
+            { -d, -d }, { d, -d }, { -d, d }, { d, d }
+        };
         for (const auto& o : offsets) {
             float r = 0.0f, g = 0.0f, b = 0.0f;
             backdrop->SampleRGB(hxs + o[0], hys + o[1], r, g, b);
             sumLuma += 0.2126f * r + 0.7152f * g + 0.0722f * b;
         }
-        headMidGrayTarget = ((sumLuma * 0.20f) < 0.50f) ? 0.96f : 0.06f;
+        const float avgLuma = sumLuma / 9.0f;
+        bwLightOnDark = (avgLuma < 0.50f);
+        headMidGrayTarget = bwLightOnDark ? 0.96f : 0.06f;
     }
     const float breathWave = cfg.breathingEffect
         ? (0.5f + 0.5f * std::sin(snap.timeSec * 2.4f))
@@ -1455,7 +1467,7 @@ void SdfRasterizer::RenderToBuffer(
             frame.core = theme.trailCore;
             frame.edge = theme.trailEdge;
             frame.slash = {slashX, slashY, slashZ, 0};
-            frame.animation = { growMode ? 0.f : 1.f, breathWave, glowWidth, 0.f };
+            frame.animation = { growMode ? 0.f : 1.f, breathWave, glowWidth, useRainbowCursor ? 1.f : 0.f };
             frame.glow2 = theme.glowColor2;
             for (int i = 0; i < trailCount; ++i) {
                 const auto& n = snap.trail[i];
@@ -1762,6 +1774,14 @@ void SdfRasterizer::RenderToBuffer(
                     auto ensureBackdropInv = [&]() {
                         if (hasSampledInv) return;
                         hasSampledInv = true;
+                        if (isBwInvert) {
+                            sampledInvRGB = bwLightOnDark
+                                ? Vec3{ 0.97f, 0.98f, 1.00f }
+                                : Vec3{ 0.06f, 0.08f, 0.11f };
+                            sampledInvLuma = bwLightOnDark ? 0.98f : 0.07f;
+                            sampledGrayProx = 0.85f; // Crisp high-contrast opposite outline on every background
+                            return;
+                        }
                         float bgR = 0.0f, bgG = 0.0f, bgB = 0.0f;
                         backdrop->SampleRGB(originXi + x, originYi + y, bgR, bgG, bgB);
                         sampledInvRGB = Vec3{ 1.0f - bgR, 1.0f - bgG, 1.0f - bgB };
@@ -1803,8 +1823,17 @@ void SdfRasterizer::RenderToBuffer(
                                 restGradRGB = Saturate(Lerp(restGradRGB, Vec3{ targetC, targetC, targetC }, 0.42f * coreHot * arrowFactor * cursorPresence));
                             }
                         } else {
+                            Vec3 baseFill = arrowFillRGB;
+                            if (useRainbowCursor && nearHead) {
+                                const float rbPhase = timeSec * 1.65f + (rel.x * 0.030f + rel.y * 0.030f) / std::max(dpi, 0.5f);
+                                baseFill = Vec3{
+                                    0.56f + 0.44f * std::cos(rbPhase),
+                                    0.56f + 0.44f * std::cos(rbPhase + 2.0943951f),
+                                    0.56f + 0.44f * std::cos(rbPhase + 4.1887902f)
+                                };
+                            }
                             const float gradT = Saturate((rel.y + cursorSize * 0.35f) * invCursorGrad);
-                            restGradRGB = Saturate(Lerp(arrowFillRGB * 1.04f, arrowFillRGB * 0.91f, gradT));
+                            restGradRGB = Saturate(Lerp(baseFill * 1.04f, baseFill * 0.91f, gradT));
                             if (cursorStyle == 4 && arrowFactor > 0.05f && cursorPresence > 0.02f) {
                                 const float sidePos = rel.x * (-sa) + rel.y * ca;
                                 const float wingSide = SmoothStep(-0.75f * dpi, 0.75f * dpi, sidePos);

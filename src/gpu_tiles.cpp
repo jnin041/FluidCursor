@@ -138,25 +138,16 @@ void GpuTiles::Disable() {
         starting_ = {};
 }
 
-void GpuTiles::Trim(bool releaseIdleDevice) {
-    if (starting_.valid() || !device_) return;
-    if (releaseIdleDevice) {
-        const ULONGLONG nowMs = GetTickCount64();
-        if (lastUsedMs_ == 0 || (nowMs >= lastUsedMs_ && nowMs - lastUsedMs_ >= 25000u)) {
-            device_->pending = false;
-            device_.reset();
-            return;
-        }
-    }
-    if (device_->capacity <= 256) return;
-    // An idle trim never needs a late result. D3D keeps in-flight resources alive.
+void GpuTiles::Trim() {
+    if (starting_.valid() || !device_ || device_->capacity <= 256) return;
+    // Drop large dynamic staging buffers while keeping the single ID3D11Device alive:
+    // repeatedly destroying & recreating D3D11 devices leaks driver kernel handles (#78).
     device_->pending = false;
     device_->DropBuffers();
 }
 
 bool GpuTiles::Submit(const TileFrame& frame, std::span<const TileWork> work) {
     if (work.empty() || work.size() > kMaxTiles || !Ready()) return false;
-    lastUsedMs_ = GetTickCount64();
     Device& d = *device_;
     if (d.pending) {
         // A previous frame was completed by the CPU. Discard its stale transfer.

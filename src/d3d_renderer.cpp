@@ -758,8 +758,8 @@ bool D3DRenderer::EnsureDibCapacity(int reqW, int reqH) {
     return true;
 }
 
-void D3DRenderer::TrimIdleMemory(bool releaseGpuDevice) {
-    gpu_.Trim(releaseGpuDevice);
+void D3DRenderer::TrimIdleMemory() {
+    gpu_.Trim();
     if (dibBitmap_ && (dibW_ > kBaseDibSide || dibH_ > kBaseDibSide)) {
         ReleaseDib();
         EnsureDibCapacity(kBaseDibSide, kBaseDibSide);
@@ -1285,6 +1285,7 @@ bool D3DRenderer::RenderFrame(
             showArrow &&
             !customSkinActive &&
             !cfg.breathingEffect &&
+            !cfg.rainbowCursor &&
             !backdropInvertActive &&
             snap.morph == 0.0f &&
             snap.trail.empty() &&

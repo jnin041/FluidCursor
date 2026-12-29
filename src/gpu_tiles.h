@@ -34,7 +34,7 @@ public:
     ~GpuTiles();
     bool Ready();
     void Disable();
-    void Trim(bool releaseIdleDevice = false);
+    void Trim();
 private:
     friend class SdfRasterizer;
     bool Submit(const TileFrame& frame, std::span<const TileWork> work);
@@ -44,7 +44,6 @@ private:
     std::shared_ptr<Device> device_;
     std::future<bool> starting_;
     ULONGLONG retryAt_ = 0;
-    ULONGLONG lastUsedMs_ = 0;
     void Fail();
 };
 

@@ -261,5 +261,12 @@
   "Advanced tuning": "Advanced tuning",
   "Speed, transitions, path nodes & auto-hide": "Speed, transitions, path nodes & auto-hide",
   "Live preview": "Live preview",
-  "Pointer & trail": "Pointer & trail"
+  "Pointer & trail": "Pointer & trail",
+  "B&W": "B&W",
+  "B&W invert": "B&W invert",
+  "Color": "Color",
+  "Color invert": "Color invert",
+  "Controlled by rainbow pointer": "Controlled by rainbow pointer",
+  "Rainbow": "Rainbow",
+  "Rainbow pointer": "Rainbow pointer"
 }

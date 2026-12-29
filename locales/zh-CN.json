@@ -261,5 +261,12 @@
   "Advanced tuning": "高级微调",
   "Speed, transitions, path nodes & auto-hide": "触发速度、过渡时长、轨迹节点与静止隐藏",
   "Live preview": "实时预览",
-  "Pointer & trail": "指针与拖尾"
+  "Pointer & trail": "指针与拖尾",
+  "B&W": "黑白",
+  "B&W invert": "黑白反色",
+  "Color": "全彩",
+  "Color invert": "全彩反色",
+  "Controlled by rainbow pointer": "当前由彩虹指针自动决定",
+  "Rainbow": "彩虹",
+  "Rainbow pointer": "彩虹指针"
 }

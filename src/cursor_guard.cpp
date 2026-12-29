@@ -122,7 +122,8 @@ GrabFeatures MeasureGrab(DWORD* pixels, int w, int h, int hotX, int hotY) {
     // Require a solid palm and separated fingers above it before matching.
     if (std::abs(palmBalance) < 54) return result;
     const DWORD fill = palmBalance > 0 ? 2 : 1;
-    if (pixels[(top + height / 2) * w + left + width / 2] != fill) return result;
+    if (pixels[(top + height / 2) * w + left + width / 2] != fill &&
+        pixels[(top + height * 5 / 8) * w + left + width / 2] != fill) return result;
     int fingers = 0;
     for (int y = top; y < top + height * 2 / 5 && fingers < 3; ++y) {
         int runs = 0;
@@ -204,6 +205,7 @@ CursorShape MatchGrabCursor(HCURSOR cursor) {
         static constexpr uint32_t smallOpen[] = {
             0xebac08ae, 0x08246a93, 0x4c6da6a2, 0x35a3b480, 0x12c590e4, // Chromium
             0x703fd1fa, 0x857691cf, 0xaa905687, 0xe13fa840, 0x54586182, 0x2276e3f6, 0x0f3422be, // Windows
+            0xa6374cee, // Windows Photos (Lightbox.dll #129)
             0x3938f6ab, 0xe9902f22, 0xc78566e2, 0x4f0e852f, 0x6cc5f305, // Monochrome
             0x386a8b1f, 0x091b6322, 0x8d77159d, 0x9078cfe5,
         };
@@ -211,6 +213,7 @@ CursorShape MatchGrabCursor(HCURSOR cursor) {
             0x16e15e5e, 0x9eb4e68e, 0x3e121ab5, 0x94aa215d, // Chromium
             0x0e8bba89, 0xd8ff074f, 0x8b112a57, 0xd2ed5d55,
             0x0c8fffa4, 0x4302f12c, 0xc9e43fbe, 0xca62be22, 0x981f3dac, // Windows
+            0x724e16b5, 0x0b5a98ef, 0xf6eb9e64, // Windows Photos (Lightbox.dll #130)
             0x3a49cbe2, 0xda61d39a, 0x4e99e0c7, 0xbd6e4f86, 0x2e8fec8d,
         };
         for (auto key : smallOpen) if (glyph.smallKey == key) return CursorShape::Grab;
@@ -242,6 +245,10 @@ CursorShape MatchGrabCursor(HCURSOR cursor) {
         {0x3c7effffffff7e3cULL, 0x187c7efffffc3c04ULL, 100}, // Qt
         {0x7c7cfefffffc7c38ULL, 0x387c7e7efcfc3c00ULL, 106}, // Windows pan
         {0x7cfefefffffefe38ULL, 0x787c7efefcfc7c00ULL, 100},
+        {0x387cfefffffcfc38ULL, 0x1078fcfefaf83810ULL, 94},  // Windows Photos (Lightbox.dll #130)
+        {0x387cfefffffcfc38ULL, 0x307cfcfefbf83810ULL, 100},
+        {0x787cfefefffcfc78ULL, 0x307cfcfefbf8f800ULL, 106},
+        {0x70fcfefefff8f838ULL, 0x3078fcfefaf8f810ULL, 100},
     };
     const uint64_t mirrorOuter = MirrorCells(glyph.silhouette), mirrorInner = MirrorCells(glyph.interior);
     auto distance = [&](const auto& family) {
@@ -824,31 +831,44 @@ bool IsBlankCursor(HCURSOR hCur) {
         BITMAP bm{};
         if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) == sizeof(bm) &&
             bm.bmBitsPixel == 32 && bm.bmWidth > 0 && bm.bmHeight > 0) {
-            const size_t count = static_cast<size_t>(bm.bmWidth) * bm.bmHeight;
+            const size_t count = static_cast<size_t>(bm.bmWidth) * static_cast<size_t>(bm.bmHeight);
             std::vector<DWORD> bits(count);
             if (GetBitmapBits(ii.hbmColor, static_cast<LONG>(count * sizeof(DWORD)), bits.data()) ==
                 static_cast<LONG>(count * sizeof(DWORD))) {
+                // Require BOTH alpha == 0 and RGB == 0 so legacy 32bpp RGB+mask cursors
+                // (whose alpha channel is zero while RGB holds visible ink) are never hidden.
                 blank = true;
                 for (DWORD px : bits) {
-                    if ((px >> 24) != 0) { blank = false; break; }
+                    if (px != 0u) { blank = false; break; }
                 }
             }
         }
     } else if (ii.hbmMask) {
         BITMAP bm{};
         if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) &&
-            bm.bmWidth > 0 && bm.bmHeight > 0) {
-            const size_t rowBytes = (static_cast<size_t>((bm.bmWidth + 31) / 32)) * 4;
-            const size_t planeBytes = rowBytes * bm.bmHeight;
-            std::vector<BYTE> bits(planeBytes * 2);
+            bm.bmWidth > 0 && bm.bmHeight >= 2 && (bm.bmHeight % 2) == 0 && bm.bmWidthBytes > 0) {
+            // Monochrome cursor hbmMask stores AND plane (top half) + XOR plane (bottom half);
+            // GetBitmapBits uses WORD-aligned row stride bm.bmWidthBytes.
+            const size_t halfH = static_cast<size_t>(bm.bmHeight / 2);
+            const size_t stride = static_cast<size_t>(bm.bmWidthBytes);
+            const size_t planeBytes = stride * halfH;
+            std::vector<BYTE> bits(planeBytes * 2u);
             if (GetBitmapBits(ii.hbmMask, static_cast<LONG>(bits.size()), bits.data()) ==
                 static_cast<LONG>(bits.size())) {
                 blank = true;
-                // AND plane all 0xFF (fully transparent) AND XOR plane all zero.
-                for (size_t i = 0; i < planeBytes; ++i) {
-                    if (bits[i] != 0xFF || bits[i + planeBytes] != 0) {
-                        blank = false;
-                        break;
+                const int fullBytes = bm.bmWidth / 8;
+                const int remBits = bm.bmWidth % 8;
+                const BYTE tailMask = remBits ? static_cast<BYTE>(0xFFu << (8 - remBits)) : 0u;
+                for (size_t y = 0; y < halfH && blank; ++y) {
+                    const BYTE* andRow = bits.data() + y * stride;
+                    const BYTE* xorRow = bits.data() + planeBytes + y * stride;
+                    for (int bx = 0; bx < fullBytes; ++bx) {
+                        if (andRow[bx] != 0xFFu || xorRow[bx] != 0u) { blank = false; break; }
+                    }
+                    if (blank && remBits) {
+                        if ((andRow[fullBytes] & tailMask) != tailMask || (xorRow[fullBytes] & tailMask) != 0u) {
+                            blank = false;
+                        }
                     }
                 }
             }

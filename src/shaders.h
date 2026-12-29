@@ -25,7 +25,7 @@ cbuffer FrameCB : register(b0)
     float4 trailCoreColor;     // rgba
     float4 trailEdgeColor;     // rgba
     float4 slashParams;        // xy = unit tangent, z = blade intensity
-    float4 morphAnimParams;    // x = morphAnimation (0=Grow, 1=Spin), y = breathWave [0..1], z = glowWidth [0.3..3.0], w = reserved
+    float4 morphAnimParams;    // x = morphAnimation (0=Grow, 1=Spin), y = breathWave [0..1], z = glowWidth [0.3..3.0], w = rainbowCursor (0 or 1)
     float4 glow2Color;         // rgb = 2nd glow gradient color, a = 1 if enabled else 0
 
     float4 trailNodes[128];    // xy = local px, z = radius px, w = normalized alpha [0..1]
@@ -1654,8 +1654,17 @@ inline constexpr const char* kFluidCursorHLSL_Part4 = R"HLSL(
         dynamicTrailEdge = lerp(dynamicTrailEdge, arrowShadowColor.rgb, heat * 0.52);
     }
 
+    float3 baseFillRGB = arrowFillColor.rgb;
+    if (morphAnimParams.w > 0.5 && nearHead)
+    {
+        float rbPhase = timeSec * 1.65 + (rel.x * 0.030 + rel.y * 0.030) / max(dpi, 0.5);
+        baseFillRGB = float3(
+            0.56 + 0.44 * cos(rbPhase),
+            0.56 + 0.44 * cos(rbPhase + 2.0943951),
+            0.56 + 0.44 * cos(rbPhase + 4.1887902));
+    }
     float gradT = saturate((rel.y + cursorSize * 0.35) / max(cursorSize * 1.1, 1.0));
-    float3 restGradRGB = saturate(lerp(arrowFillColor.rgb * 1.04, arrowFillColor.rgb * 0.91, gradT));
+    float3 restGradRGB = saturate(lerp(baseFillRGB * 1.04, baseFillRGB * 0.91, gradT));
     // Origami two-tone wing fold shading for PaperPlane cursor style (bright upper wing, gently shaded lower folded wing)
     if (cursorStyle == 4 && arrowFactor > 0.05 && cursorPresence > 0.02)
     {

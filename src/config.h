@@ -46,6 +46,12 @@ enum class MorphAnimStyle : int {
     Spin = 1       // Classic: align to travel direction and spin back along curved arc
 };
 
+enum class InvertMode : int {
+    Off   = 0,     // Normal user/preset pointer color
+    Color = 1,     // Per-pixel full-color real-time background inversion
+    BW    = 2      // High-contrast monochrome black/white adaptive inversion (area-averaged luminance)
+};
+
 struct ColorRGBA {
     float r = 1.0f;
     float g = 1.0f;
@@ -72,6 +78,8 @@ struct SavedProfile {
     bool enableTrail = true;
     bool enableMorph = true;
     bool realInvertCursor = true;
+    InvertMode invertMode = InvertMode::Color;
+    bool rainbowCursor = false;
     bool breathingEffect = false;
     bool speedColors = false;
     bool slashEffect = false;
@@ -123,7 +131,9 @@ struct AppConfig {
     bool hideSystemArrow = true;
     bool enableTrail = true;          // Render fluid trail behind fast cursor movement
     bool enableMorph = true;          // Melt cursor into trail during fast movement (false = keep crisp cursor)
-    bool realInvertCursor = true;     // Subpixel anti-aliased real-time background-inverting cursor
+    bool realInvertCursor = true;     // Kept synced with invertMode != InvertMode::Off for backward compatibility
+    InvertMode invertMode = InvertMode::Color; // Off / Color (per-pixel) / BW (high-contrast monochrome)
+    bool rainbowCursor = false;       // Smooth predictable rainbow-cycling pointer body
     bool breathingEffect = false;     // Subtle sinusoidal breathing glow pulse while resting
     bool pauseInFullscreen = true;
     bool clickPulse = true;
