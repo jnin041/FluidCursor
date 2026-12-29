@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include "../tests/ribbon_halo_selector.h"
 
 namespace fc {
 
@@ -1415,10 +1416,11 @@ void SdfRasterizer::RenderToBuffer(
                 ps.invBaLenSq = 1.0f / std::max(ps.bax * ps.bax + ps.bay * ps.bay, 1e-5f);
 
                 const float maxR = std::max(ps.ar, ps.br) + glowRadius + aaTrail + fluidPad;
-                ps.minX = std::min(ps.ax, ps.bx) - maxR;
-                ps.minY = std::min(ps.ay, ps.by) - maxR;
-                ps.maxX = std::max(ps.ax, ps.bx) + maxR;
-                ps.maxY = std::max(ps.ay, ps.by) + maxR;
+                const float haloPad = std::max(maxR, std::max(ps.ar, ps.br) + glowRadius + aaTrail);
+                ps.minX = std::min(ps.ax, ps.bx) - haloPad;
+                ps.minY = std::min(ps.ay, ps.by) - haloPad;
+                ps.maxX = std::max(ps.ax, ps.bx) + haloPad;
+                ps.maxY = std::max(ps.ay, ps.by) + haloPad;
                 markRectSeg(ps.minX, ps.minY, ps.maxX, ps.maxY, i);
             }
         }
@@ -1564,6 +1566,7 @@ void SdfRasterizer::RenderToBuffer(
                     float crossTrail = 1.0f;
                     float trailGlowAlpha = 0.0f;
                     float trailArcGrad = 0.0f;
+                    RibbonHalo halo;
                     float dTrailNear = 1e6f;
                     float trailNearAlpha = 0.0f;
                     float fluidPhase = 0.0f;
@@ -1620,38 +1623,30 @@ void SdfRasterizer::RenderToBuffer(
                                 float rSeg = Lerp(ps.ar, ps.br, h);
                                 const float aSeg = Lerp(ps.aa, ps.ba, h);
                                 const float perpx = pax - ps.bax * h;
-                                const float perpy = pay - ps.bay * h;
-                                const float dRaw = std::sqrt(perpx * perpx + perpy * perpy);
+                                    const float perpy = pay - ps.bay * h;
+                                    const float dRaw = std::sqrt(perpx * perpx + perpy * perpy);
+                                    const float sArc = (static_cast<float>(i) + h) * invSeg;
+                                    float phase = 0.0f;
 
                                 if (slashZ > 0.0f) {
                                     blade = std::max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi, slashZ));
                                 }
+                                if (trailStyle != 2) {
+                                    const float coreRadius = std::max(ps.ar, ps.br);
+                                    if (std::max(coreRadius + glowRadius + aaTrail, coreRadius + fluidPad) < dRaw) return;
+                                }
                                 if (trailStyle == 4) {
-                                    const float sArc = (static_cast<float>(i) + h) * invSeg;
                                     const float wave = std::sin(sArc * 16.0f - timeSec * 7.5f + dRaw * invDpiSafe);
                                     rSeg *= (1.0f + 0.24f * wave * (1.0f - sArc * 0.35f));
-                                    const float candidateCov = (1.0f - SmoothStep(-aaTrail * 0.55f, aaTrail * 0.95f, dRaw - rSeg)) * aSeg;
-                                    if (candidateCov >= trailCoreAlpha) {
-                                        fluidPhase = sArc * 5.2f - timeSec * 2.8f + wave * 0.65f;
-                                    }
+                                    phase = sArc * 5.2f - timeSec * 2.8f + wave * 0.65f;
                                 }
 
                                 const float dSeg = dRaw - rSeg;
+                                halo.Add({ dSeg, aSeg, sArc, phase });
                                 crossTrail = std::min(crossTrail, dRaw / std::max(rSeg, 0.5f));
                                 const float cov = 1.0f - SmoothStep(-aaTrail * 0.55f, aaTrail * 0.95f, dSeg);
                                 trailCoreAlpha = std::max(trailCoreAlpha, cov * aSeg);
 
-                                if (dSeg < glowRadius) {
-                                    const float gExp = (dSeg <= 0.0f) ? 1.0f : std::exp(-dSeg * invGlowHalf);
-                                    const float gCov = gExp * (1.0f - SmoothStep(0.0f, glowRadius, dSeg));
-                                    const float gVal = gCov * aSeg;
-                                    if (gVal >= trailGlowAlpha) {
-                                        trailGlowAlpha = gVal;
-                                        if (hasGlowGrad) {
-                                            trailArcGrad = (static_cast<float>(i) + h) * invSeg;
-                                        }
-                                    }
-                                }
                                 if (i < 5 && dSeg < dTrailNear) {
                                     dTrailNear = dSeg;
                                     trailNearAlpha = aSeg;
@@ -1670,6 +1665,12 @@ void SdfRasterizer::RenderToBuffer(
                             const int idx = 64 + std::countr_zero(hi);
                             hi &= (hi - 1u);
                             evalSegIdx(idx);
+                        }
+                        if (trailStyle != 2 && halo.d < glowRadius) {
+                            // Visibility is global; tile iteration only selects the nearest surface.
+                            trailGlowAlpha = halo.Coverage(glowRadius);
+                            trailArcGrad = halo.arc;
+                            fluidPhase = halo.phase;
                         }
                     }
 

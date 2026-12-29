@@ -434,6 +434,30 @@ inline float evalUnifiedCursorSDF(float2 rel, float L, float rHead, float angle,
     return mix(d0, d1, shapeBlend);
 }
 
+inline void selectRibbonHalo(float d, float alpha, float arc, float phase, float tt, float heat,
+                             float3 edgeEnd, float3 edgeStart, float3 hot,
+                             thread float &bestD, thread float &bestAlpha, thread float &bestArc,
+                             thread float &bestPhase, thread float3 &bestEdge) {
+    const float kTie = 1e-5f;
+    const float3 edge = mix(mix(edgeEnd, edgeStart, tt), hot, sat(heat * 0.45f));
+    const float delta = d - bestD;
+    if (delta > kTie) return;
+    if (delta < -kTie) {
+        bestD = d;
+        bestAlpha = alpha;
+        bestArc = arc;
+        bestPhase = phase;
+        bestEdge = edge;
+        return;
+    }
+    const float w = 0.5f + delta * 50000.0f;
+    bestAlpha = mix(bestAlpha, alpha, w);
+    bestArc = mix(bestArc, arc, w);
+    bestPhase = mix(bestPhase, phase, w);
+    bestEdge = mix(bestEdge, edge, w);
+    bestD += delta * 0.5f;
+}
+
 // Uniform layout (see Renderer.swift):
 // 0..79 header, 80..591 trail nodes (128*4), 592 particleCount, 593..784 particles (48*4)
 fragment float4 fs_main(float4 pos [[position]],
@@ -524,12 +548,15 @@ fragment float4 fs_main(float4 pos [[position]],
     }
 
     // 2. Trail evaluation (Comet / Neon / Beads / Minimal / Fluid)
+    // Halo color and coverage are selected by nearest surface, not maximum coverage.
     float trailCoreAlpha = 0.0f;
     float trailGlowAlpha = 0.0f;
     float dTrailNear = 1e6f;
     float trailNearAlpha = 0.0f;
     float trailArcGrad = 0.0f;
     float fluidPhase = 0.0f;
+    float trailGlowDist = 1e6f;
+    float trailGlowSurfaceAlpha = 0.0f;
     float refA = (trailCount >= 1) ? max(u[80 + 3], 1e-4f) : 1.0f;
     float3 winCore = trailCore.rgb;
     float3 winEdge = trailEdge.rgb;
@@ -623,17 +650,19 @@ fragment float4 fs_main(float4 pos [[position]],
                 float aSeg = mix(nAa, nBa, h);
                 float dRaw = length(pa - ba * h);
 
+                const float sArc = (float(i) + h) * invSeg;
+                float phase = 0.0f;
                 if (trailStyle == 4) {
-                    float sArc = (float(i) + h) * invSeg;
-                    float wave = sin(sArc * 16.0f - timeSec * 7.5f + dRaw * 0.14f / max(dpi, 0.5f));
+                    const float wave = sin(sArc * 16.0f - timeSec * 7.5f + dRaw * 0.14f / max(dpi, 0.5f));
                     rSeg *= (1.0f + 0.24f * wave * (1.0f - sArc * 0.35f));
-                    float cand = (1.0f - smoothstep(-aaTrail * 0.55f, aaTrail * 0.95f, dRaw - rSeg)) * aSeg;
-                    if (cand >= trailCoreAlpha) {
-                        fluidPhase = sArc * 5.2f - timeSec * 2.8f + wave * 0.65f;
-                    }
+                    phase = sArc * 5.2f - timeSec * 2.8f + wave * 0.65f;
                 }
 
                 float dSeg = dRaw - rSeg;
+                float tt = sat(aSeg / refA);
+                selectRibbonHalo(dSeg, aSeg, sArc, phase, tt, heat,
+                                 trailEdgeEnd.rgb, trailEdge.rgb, trailHot.rgb,
+                                 trailGlowDist, trailGlowSurfaceAlpha, trailArcGrad, fluidPhase, winEdge);
                 if (slashStrength > 0.002f) {
                     float rBlade = max(0.7f * dpi, rSeg * 0.28f);
                     float bladeCov = 1.0f - smoothstep(-0.45f * dpi, 0.85f * dpi, dRaw - rBlade);
@@ -646,18 +675,9 @@ fragment float4 fs_main(float4 pos [[position]],
                 }
 
                 float covA = (1.0f - smoothstep(-aaTrail * 0.55f, aaTrail * 0.95f, dSeg)) * aSeg;
-                float tt = sat(aSeg / refA);
                 if (covA > trailCoreAlpha) {
                     trailCoreAlpha = covA;
                     winCore = mix(mix(trailCoreEnd.rgb, trailCore.rgb, tt), trailHot.rgb, sat(heat * 0.5f));
-                }
-
-                float gCov = exp(-max(dSeg, 0.0f) / max(glowRadius * 0.48f, 1.0f)) * (1.0f - smoothstep(0.0f, glowRadius, dSeg));
-                float gA = gCov * aSeg;
-                if (gA > trailGlowAlpha) {
-                    trailGlowAlpha = gA;
-                    winEdge = mix(mix(trailEdgeEnd.rgb, trailEdge.rgb, tt), trailHot.rgb, sat(heat * 0.45f));
-                    trailArcGrad = (float(i) + h) * invSeg;
                 }
 
                 if (i < 5 && dSeg < dTrailNear) {
@@ -665,6 +685,11 @@ fragment float4 fs_main(float4 pos [[position]],
                     trailNearAlpha = aSeg;
                 }
             }
+        }
+        if (trailStyle != 2 && trailGlowDist < glowRadius) {
+            // Decide coverage after selection so tile ranges cannot change its peak.
+            float gCov = exp(-max(trailGlowDist, 0.0f) / max(glowRadius * 0.48f, 1.0f)) * (1.0f - smoothstep(0.0f, glowRadius, trailGlowDist));
+            trailGlowAlpha = gCov * trailGlowSurfaceAlpha;
         }
     }
 
