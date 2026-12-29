@@ -49,8 +49,9 @@ static_assert(std::size(kSlots) == static_cast<size_t>(CursorShape::Grab));
 GrabCursorOverride grabOverride;
 
 void RestoreGrabCursor() {
-    if (!grabOverride.BeginRestore()) return;
-    grabOverride.FinishRestore(MagShowSystemCursor(TRUE) != FALSE);
+    grabOverride.RestoreExclusive([] {
+        return MagShowSystemCursor(TRUE) != FALSE;
+    });
 }
 
 // Inspect the visible glyph, not its owning window or resource ID. The same
@@ -987,7 +988,7 @@ void CursorGuard::Shutdown() {
         }
         magInitialized_ = false;
         magOwnedLocally_ = false;
-        if (grabOverride.CanReleaseForShutdown()) grabOverride.Reset();
+        grabOverride.ResetIfCanRelease();
     }
     grabCacheUntil_ = retryMagAfter_ = 0;
 
@@ -1269,7 +1270,7 @@ bool CursorGuard::TryAppCursor(HCURSOR cursor, ULONGLONG now, CursorShape& shape
 
     // An application-owned HCURSOR cannot be hidden via SetSystemCursor. This
     // temporary override leaves GetCursorInfo intact for the next frame.
-    if (!grabOverride.IsHidden()) {
+    const bool overrideOwned = grabOverride.HideIfNeeded([&]() {
         if (!magInitialized_) {
             if (magInitProvider_) {
                 magInitialized_ = magInitProvider_();
@@ -1283,8 +1284,9 @@ bool CursorGuard::TryAppCursor(HCURSOR cursor, ULONGLONG now, CursorShape& shape
             retryMagAfter_ = now + 2000;
             return false;
         }
-        grabOverride.OnHideSucceeded();
-    }
+        return true;
+    });
+    if (!overrideOwned) return false;
     shape = cachedGrab_;
     // Some applications keep the open hand set for the entire drag.
     const int primary = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include <string_view>
 
 namespace fc {
@@ -152,7 +153,35 @@ public:
         restorePending_.store(false, std::memory_order_release);
     }
 
+    // Composite sequences shared by the render thread (hide) and the UI/crash
+    // restore paths. They must be atomic with respect to each other: BeginRestore()
+    // clears hidden_ before MagShowSystemCursor(TRUE), so an interleaved hide can
+    // otherwise finish with hidden_ == true while the last OS call showed the
+    // cursor. Recursive so a crash handler on a thread interrupted inside a
+    // sequence can still restore.
+    template <class HideFn>
+    bool HideIfNeeded(HideFn&& hide) {
+        std::lock_guard<std::recursive_mutex> lk(mutex_);
+        if (IsHidden()) return true;
+        if (!hide()) return false;
+        OnHideSucceeded();
+        return true;
+    }
+
+    template <class RestoreFn>
+    void RestoreExclusive(RestoreFn&& restore) {
+        std::lock_guard<std::recursive_mutex> lk(mutex_);
+        if (!BeginRestore()) return;
+        FinishRestore(restore());
+    }
+
+    void ResetIfCanRelease() {
+        std::lock_guard<std::recursive_mutex> lk(mutex_);
+        if (CanReleaseForShutdown()) Reset();
+    }
+
 private:
+    mutable std::recursive_mutex mutex_;
     std::atomic<bool> hidden_{false};
     std::atomic<bool> restorePending_{false};
 };
