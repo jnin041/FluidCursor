@@ -186,14 +186,10 @@ void MotionEngine::BuildSmoothTrail(
         return;
     }
 
+    // Physics mode uses the same history window as the classic trail: its visible length is
+    // normalized to trailDurationMs in StepInto (maxTrailLenPx), so the old short shutter
+    // window would starve the path before that length is reached.
     double durationSec = static_cast<double>(cfg.trailDurationMs) * 0.001;
-    if (cfg.physicsMotionBlur) {
-        // Keep enough path history to sample the full physical shutter exposure cleanly across
-        // 60Hz/144Hz/160Hz/240Hz without starving into < 2 points; maxTrailLenPx enforces exact length.
-        double shutterMult = std::clamp(static_cast<double>(cfg.trailDurationMs) / 175.0, 0.35, 3.5);
-        double shutterExposureSec = std::clamp(0.048 * shutterMult, 0.024, 0.16);
-        durationSec = std::max(shutterExposureSec * 1.65, 0.065);
-    }
 
     float widthMult = 1.0f;
     if (cfg.trailStyle == TrailStyle::Minimal) widthMult = 0.62f;
@@ -620,17 +616,19 @@ void MotionEngine::StepInto(
     float maxPhysTrailLenPx = -1.0f; // < 0 means unbounded (classic duration mode)
 
     if (cfg.physicsMotionBlur) {
-        // True optical camera shutter exposure: streak length = speed * shutterExposureSec,
-        // invariant across 60Hz/144Hz/160Hz/240Hz without collapsing on sub-refresh polling ticks!
+        // Per-frame displacement sampling stays, so the streak does not collapse on
+        // sub-refresh polling ticks. The visible length now follows the configured trail
+        // duration instead of a short fixed shutter exposure: the old exposure produced
+        // only ~27% of the classic trail at the default 145 ms, which read as a stubby tail.
         float shutterMult = std::clamp(cfg.trailDurationMs / 175.0f, 0.35f, 3.5f);
-        float shutterExposureSec = std::clamp(0.048f * shutterMult, 0.024f, 0.16f);
+        float trailLenSec = std::clamp(cfg.trailDurationMs * 0.001f, 0.060f, 0.600f);
 
         float startSpd = std::max(80.0f, cfg.morphStartSpeed * 0.72f);
         float fullSpd  = std::max(startSpd + 320.0f, cfg.morphFullSpeed * 0.85f);
         targetMorph = SmoothStep(startSpd, fullSpd, smoothSpeedDip_);
 
         float physLenDip = std::max(
-            smoothSpeedDip_ * shutterExposureSec,
+            smoothSpeedDip_ * trailLenSec,
             std::max(frameDispDip, smoothFrameDispDip_) * (2.6f * shutterMult));
         maxPhysTrailLenPx = physLenDip * dpiScale;
     } else {
@@ -692,8 +690,8 @@ void MotionEngine::StepInto(
     float trailTarget = cfg.enableTrail
         ? (cfg.physicsMotionBlur ? SmoothStep(0.03f, 0.32f, morph_) : SmoothStep(0.06f, 0.42f, targetMorph))
         : 0.0f;
-    if (cfg.physicsMotionBlur || !cfg.enableTrail) {
-        // Preserve the short physical shutter response and explicit disable.
+    if (!cfg.enableTrail) {
+        // Explicit disable keeps the short fade used before.
         trailReleaseStartSec_ = -1.0;
         float trailTau = (trailTarget > trailVis_) ? 0.018f : std::min(0.050f, cfg.morphOutMs * 0.00050f);
         trailVis_ += (trailTarget - trailVis_) * (1.0f - std::exp(-dt / std::max(trailTau, 0.008f)));
