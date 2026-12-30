@@ -46,7 +46,8 @@ enum class CursorShape : int {
     VertText    = 34, // Horizontal I-Beam for vertical text
     Copy        = 35, // Current cursor style + '+' copy badge
     Alias       = 36, // Current cursor style + shortcut curved arrow badge
-    Count       = 37
+    RightArrow  = 37, // Right-pointing line-selection arrow (Word/Notepad/RichEdit/IDE left margin)
+    Count       = 38
 };
 
 inline bool IsAnimatedCursorShape(CursorShape s) {

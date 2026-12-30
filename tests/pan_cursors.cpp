@@ -82,6 +82,22 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::printf("PASS system cursors negative & synonym test\n");
 
+    // 1b. Disk-loaded standard Windows Aero arrow must NEVER match RightArrow (even if live IDC_ARROW is hidden)
+    {
+        for (int sz : {32, 48, 64, 96}) {
+            auto arrow = static_cast<HCURSOR>(LoadImageW(
+                nullptr, L"C:\\Windows\\Cursors\\aero_arrow.cur", IMAGE_CURSOR, sz, sz, LR_LOADFROMFILE));
+            if (arrow) {
+                CursorShape got = fc::MatchPanCursor(arrow);
+                DestroyCursor(arrow);
+                if (got == CursorShape::RightArrow) {
+                    std::printf("FAIL negative test: aero_arrow.cur sz=%d misclassified as RightArrow!\n", sz);
+                    return 1;
+                }
+            }
+        }
+    }
+
     // A custom inverted brush/cross must remain native, even though its
     // AND/XOR encoding is the same as the browser's resize glyphs.
     BYTE andMask[128], xorMask[128]{};
@@ -151,10 +167,15 @@ int wmain(int argc, wchar_t** argv) {
     static constexpr ExpectEntry kIEFrame[] = {
         {103, CursorShape::No, true}, {642, CursorShape::No, true}, {845, CursorShape::ZoomIn, true}, {846, CursorShape::ZoomOut, true}
     };
+    static constexpr ExpectEntry kRichEdit[] = {
+        {107, CursorShape::RightArrow}
+    };
     bool ok = true;
     ok &= VerifyDll(L"C:\\Windows\\System32\\comctl32.dll", kComctl, std::size(kComctl), "comctl32.dll");
     ok &= VerifyDll(L"C:\\Windows\\System32\\ole32.dll", kOle, std::size(kOle), "ole32.dll");
     ok &= VerifyDll(L"C:\\Windows\\System32\\ieframe.dll", kIEFrame, std::size(kIEFrame), "ieframe.dll");
+    ok &= VerifyDll(L"C:\\Windows\\System32\\msftedit.dll", kRichEdit, std::size(kRichEdit), "msftedit.dll");
+    ok &= VerifyDll(L"C:\\Windows\\System32\\riched20.dll", kRichEdit, std::size(kRichEdit), "riched20.dll");
     if (argc >= 2) {
         ok &= VerifyDll(argv[1], kChrome, std::size(kChrome), "chrome.dll", true);
     }

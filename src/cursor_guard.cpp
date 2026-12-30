@@ -487,6 +487,13 @@ CursorShape MatchKnownNormalCursor(const PanFeatures& f) {
     };
     if (f.aspect >= 60 && f.aspect <= 70)
         for (auto key : alias) if (f.normalKey == key) return CursorShape::Alias;
+    // Windows RichEdit / Notepad / WordPad right-pointing line-selection margin arrow (msftedit.dll & riched20.dll #107)
+    static constexpr uint64_t rightArrow[] = {
+        0x0329df9d62e02634ULL, 0x2196ce3cbf6c5d3aULL,
+        0x5f1d85b8c88e91ccULL, 0xab5e505e0553c535ULL,
+    };
+    if (f.aspect >= 45 && f.aspect <= 75)
+        for (auto key : rightArrow) if (f.normalKey == key) return CursorShape::RightArrow;
     return CursorShape::Count;
 }
 
@@ -548,7 +555,7 @@ CursorShape MatchPanCursor(HCURSOR cursor) {
         const uint64_t tSil = TransposeCells(f.silhouette);
         const uint64_t tDark = TransposeCells(f.dark);
         const bool emptyCorners = (f.silhouette & 0xc3c300000000c3c3ULL) == 0ULL;
-        const bool solidCenter  = (f.silhouette & 0x0000001818000000ULL) == 0x0000001818000000ULL;
+        const bool solidCross   = (f.silhouette & 0x0018187e7e181800ULL) == 0x0018187e7e181800ULL;
         const bool reachesVert  = (f.silhouette & 0x1800000000000000ULL) != 0ULL &&
                                   (f.silhouette & 0x0000000000000018ULL) != 0ULL;
         const bool reachesHorz  = (f.silhouette & 0x0000008080000000ULL) != 0ULL &&
@@ -558,7 +565,7 @@ CursorShape MatchPanCursor(HCURSOR cursor) {
         const bool hasWhiteBody = (std::popcount(f.light) >= 6) &&
                                   ((f.light & 0x0000001818000000ULL) != 0ULL);
         if (f.aspect >= 88 && f.aspect <= 112 &&
-            emptyCorners && solidCenter && reachesVert && reachesHorz &&
+            emptyCorners && solidCross && reachesVert && reachesHorz &&
             symmetric90 && hasWhiteBody) {
             return CursorShape::Cell;
         }
@@ -612,18 +619,26 @@ CursorShape MatchPanCursor(HCURSOR cursor) {
         { 0x181c18ffffff3c18ULL, 0x181c18ffffff1c18ULL, 100, CursorShape::RowResize,  5 },
         { 0xff313131313131ffULL, 0xff313131313131ffULL,  77, CursorShape::VertText,  12 },
         { 0xbd818181818181bdULL, 0xbd818181818181bdULL,  52, CursorShape::VertText,  12 },
-        { 0x181818ffff181818ULL, 0x0018187e7e181800ULL, 100, CursorShape::Cross,     10 },
-        { 0x7cfcfeffff7c0c0cULL, 0x7c848285ff7c1c0cULL,  77, CursorShape::Hand,      12 },
-        { 0x3c7ef3fbdfcf7e3cULL, 0x3c7ef3fbdfcf7e3cULL, 100, CursorShape::No,        10 }
+        { 0x181818ffff181818ULL, 0x0018187e7e181800ULL, 100, CursorShape::Cross,      10 },
+        { 0x7cfcfeffff7c0c0cULL, 0x7c848285ff7c1c0cULL,  77, CursorShape::Hand,       12 },
+        { 0x3c7ef3fbdfcf7e3cULL, 0x3c7ef3fbdfcf7e3cULL, 100, CursorShape::No,         10 },
+        // Right-pointing line-selection margin arrows (Word / WPS / RichEdit / Notepad / VS Code / Scintilla)
+        { 0x068edcfffef8f0c0ULL, 0x068af4af868cb0e0ULL,  60, CursorShape::RightArrow, 12 },
+        { 0x0edcfffffcf8e080ULL, 0x8efe8f838698e0c0ULL,  63, CursorShape::RightArrow, 14 },
+        { 0x1cdcf8fffcf8e080ULL, 0x18fc8f828498e080ULL,  65, CursorShape::RightArrow, 14 }
     };
 
     const bool hasHorzArrows = std::popcount(f.silhouette & 0x0000420000420000ULL) >= 3;
     const bool hasVertArrows = std::popcount(f.silhouette & 0x0024000000002400ULL) >= 3;
+    const bool hasTopRightTip = (f.silhouette & 0x00000000000000C0ULL) != 0ULL &&
+                                (f.silhouette & 0x0000000000000003ULL) == 0ULL &&
+                                f.aspect >= 45 && f.aspect <= 82;
     int bestDist = 999;
     CursorShape bestShape = CursorShape::Count;
     for (const auto& ref : kRefs) {
         if (ref.shape == CursorShape::ColResize && !hasHorzArrows) continue;
         if (ref.shape == CursorShape::RowResize && !hasVertArrows) continue;
+        if (ref.shape == CursorShape::RightArrow && !hasTopRightTip) continue;
         const int dSil = std::popcount(f.silhouette ^ ref.sil);
         const int dDark = std::popcount(f.dark ^ ref.dark);
         const int dAsp = std::abs(f.aspect - ref.aspect) / 6;

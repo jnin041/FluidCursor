@@ -4,19 +4,31 @@
 #include "localization.h"
 
 #include <Windows.h>
-#include <dwmapi.h>
 #include <objidl.h>
+#include <dwmapi.h>
 #include <algorithm>
-namespace Gdiplus { using std::min; using std::max; }
-#include <gdiplus.h>
 #include <cmath>
 #include <string>
 
+namespace Gdiplus {
+using std::min;
+using std::max;
+}
+#include <gdiplus.h>
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
 namespace fc {
 
-// Lightweight, zero-overhead-when-disabled Win32 floating CapsLock ON indicator pill (Issue #80).
-// Click the pill to turn CapsLock OFF immediately; automatically follows the active cursor monitor
-// and supports bottom-center, bottom-right corner, or follow-cursor placement.
+// Lightweight optional CapsLock ON indicator pill (Issue #80 / #90).
+// - Zero HWNDs / zero timers when disabled.
+// - Uses an invisible HWND_MESSAGE timer window while enabled & CapsLock is OFF, and only
+//   creates the visible WS_POPUP pill while CapsLock is actually ON (destroying it immediately
+//   when CapsLock turns OFF). That guarantees zero DWM hidden-window ghost frames when changing
+//   indicator position or settings while CapsLock is OFF (#90).
+// - Clicking the pill turns CapsLock OFF immediately.
 class CapsLockIndicator {
 public:
     CapsLockIndicator() = default;
@@ -27,18 +39,21 @@ public:
 
     void Configure(HINSTANCE hInst, bool enabled, CapsLockPos pos, bool excludeFromCapture) {
         hInst_ = hInst;
-        const bool changed = (enabled_ != enabled) || (pos_ != pos) || (excludeFromCapture_ != excludeFromCapture);
+        const bool exclChanged = (excludeFromCapture_ != excludeFromCapture);
+        const bool changed = (enabled_ != enabled) || (pos_ != pos) || exclChanged;
         enabled_ = enabled;
         pos_ = pos;
         excludeFromCapture_ = excludeFromCapture;
 
         if (!enabled_) {
-            DestroyPill();
+            Shutdown();
             return;
         }
-        EnsureWindow();
-        if (hwnd_ && changed) {
-            ApplyCaptureExclusion();
+        EnsureTimerWindow();
+        if (changed) {
+            if (pillHwnd_ && IsWindow(pillHwnd_) && exclChanged) {
+                ApplyCaptureExclusion();
+            }
             lastMon_ = nullptr;
             lastMx_ = -999999;
             lastMy_ = -999999;
@@ -47,27 +62,29 @@ public:
     }
 
     void RefreshLanguage() {
-        if (!enabled_ || !hwnd_) return;
+        if (!enabled_ || !timerHwnd_) return;
         lastMon_ = nullptr;
         SyncNow(true);
     }
 
     void PollTick() {
-        if (!enabled_ || !hwnd_) return;
+        if (!enabled_) return;
         SyncNow(false);
     }
 
     void Shutdown() {
         enabled_ = false;
-        DestroyPill();
+        DestroyPillWindow();
+        DestroyTimerWindow();
     }
 
 private:
-    static constexpr wchar_t kClassName[] = L"FluidCursorCapsPillClass";
+    static constexpr wchar_t kTimerClassName[] = L"FluidCursorCapsTimerClass";
+    static constexpr wchar_t kPillClassName[]  = L"FluidCursorCapsPillClass";
     static constexpr UINT_PTR kTimerId = 41;
     static constexpr UINT kPollMs = 150;
 
-    static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static LRESULT CALLBACK StaticTimerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         CapsLockIndicator* self = nullptr;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -76,7 +93,23 @@ private:
         } else {
             self = reinterpret_cast<CapsLockIndicator*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
-        if (self) return self->WndProc(hwnd, msg, wParam, lParam);
+        if (self && msg == WM_TIMER && wParam == kTimerId) {
+            self->SyncNow(false);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK StaticPillWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        CapsLockIndicator* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            self = static_cast<CapsLockIndicator*>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        } else {
+            self = reinterpret_cast<CapsLockIndicator*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        if (self) return self->PillWndProc(hwnd, msg, wParam, lParam);
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
@@ -107,59 +140,82 @@ private:
         return 96;
     }
 
-    void EnsureWindow() {
-        if (hwnd_ && IsWindow(hwnd_)) return;
-        if (!classRegistered_) {
+    void EnsureTimerWindow() {
+        if (timerHwnd_ && IsWindow(timerHwnd_)) return;
+        if (!timerClassRegistered_) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = StaticTimerWndProc;
+            wc.hInstance = hInst_;
+            wc.lpszClassName = kTimerClassName;
+            if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+                timerClassRegistered_ = true;
+            }
+        }
+        timerHwnd_ = CreateWindowExW(
+            0, kTimerClassName, L"", 0,
+            0, 0, 0, 0,
+            HWND_MESSAGE, nullptr, hInst_, this);
+        if (timerHwnd_) {
+            SetTimer(timerHwnd_, kTimerId, kPollMs, nullptr);
+        }
+    }
+
+    void DestroyTimerWindow() {
+        if (timerHwnd_ && IsWindow(timerHwnd_)) {
+            KillTimer(timerHwnd_, kTimerId);
+            DestroyWindow(timerHwnd_);
+        }
+        timerHwnd_ = nullptr;
+    }
+
+    void EnsurePillWindow(int x, int y, int w, int h) {
+        if (pillHwnd_ && IsWindow(pillHwnd_)) return;
+        if (!pillClassRegistered_) {
             WNDCLASSEXW wc{};
             wc.cbSize = sizeof(wc);
             wc.style = CS_HREDRAW | CS_VREDRAW;
-            wc.lpfnWndProc = StaticWndProc;
+            wc.lpfnWndProc = StaticPillWndProc;
             wc.hInstance = hInst_;
             wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
-            wc.lpszClassName = kClassName;
+            wc.lpszClassName = kPillClassName;
             if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
-                classRegistered_ = true;
+                pillClassRegistered_ = true;
             }
         }
-        hwnd_ = CreateWindowExW(
+        pillHwnd_ = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            kClassName,
+            kPillClassName,
             L"CapsLock",
             WS_POPUP,
-            0, 0, 140, 32,
+            x, y, w, h,
             nullptr, nullptr, hInst_, this);
-        if (hwnd_) {
+        if (pillHwnd_) {
             DWORD cornerPref = 2; // DWMWCP_ROUND on Windows 11
-            DwmSetWindowAttribute(hwnd_, 33, &cornerPref, sizeof(cornerPref));
+            DwmSetWindowAttribute(pillHwnd_, 33, &cornerPref, sizeof(cornerPref));
+            ShowWindow(pillHwnd_, SW_SHOWNOACTIVATE);
             ApplyCaptureExclusion();
-            SetTimer(hwnd_, kTimerId, kPollMs, nullptr);
         }
     }
 
     void ApplyCaptureExclusion() {
-        if (!hwnd_) return;
-        SetWindowDisplayAffinity(hwnd_, excludeFromCapture_ ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        if (!pillHwnd_ || !IsWindow(pillHwnd_)) return;
+        SetWindowDisplayAffinity(pillHwnd_, excludeFromCapture_ ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
     }
 
-    void DestroyPill() {
-        if (hwnd_ && IsWindow(hwnd_)) {
-            KillTimer(hwnd_, kTimerId);
-            DestroyWindow(hwnd_);
+    void DestroyPillWindow() {
+        if (pillHwnd_ && IsWindow(pillHwnd_)) {
+            DestroyWindow(pillHwnd_);
         }
-        hwnd_ = nullptr;
-        visible_ = false;
+        pillHwnd_ = nullptr;
         lastMon_ = nullptr;
     }
 
     void SyncNow(bool forceLayout) {
-        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        if (!enabled_) return;
         const bool capsOn = IsCapsLockOn();
         if (!capsOn) {
-            if (visible_) {
-                ShowWindow(hwnd_, SW_HIDE);
-                visible_ = false;
-            }
-            lastMon_ = nullptr;
+            DestroyPillWindow();
             return;
         }
 
@@ -168,7 +224,8 @@ private:
         HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         const bool movedEnough = (pos_ == CapsLockPos::Cursor) &&
             (std::abs(pt.x - lastMx_) >= 4 || std::abs(pt.y - lastMy_) >= 4);
-        if (!forceLayout && visible_ && hMon == lastMon_ && !movedEnough) {
+        const bool alreadyOpen = (pillHwnd_ != nullptr && IsWindow(pillHwnd_));
+        if (!forceLayout && alreadyOpen && hMon == lastMon_ && !movedEnough) {
             return;
         }
 
@@ -183,7 +240,7 @@ private:
         int w = static_cast<int>(std::lround(138.0f * scale));
         int h = static_cast<int>(std::lround(32.0f * scale));
         {
-            HDC hdc = GetDC(hwnd_);
+            HDC hdc = GetDC(nullptr);
             if (hdc) {
                 Gdiplus::Graphics g(hdc);
                 Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
@@ -192,7 +249,7 @@ private:
                 g.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &box);
                 w = std::max(static_cast<int>(std::lround(112.0f * scale)),
                              static_cast<int>(std::ceil(box.Width + 46.0f * scale)));
-                ReleaseDC(hwnd_, hdc);
+                ReleaseDC(nullptr, hdc);
             }
         }
 
@@ -218,17 +275,20 @@ private:
         lastMx_ = pt.x;
         lastMy_ = pt.y;
 
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h,
-                     SWP_NOACTIVATE | (visible_ ? 0 : SWP_SHOWWINDOW));
-        if (!visible_) {
-            visible_ = true;
+        if (!alreadyOpen) {
+            EnsurePillWindow(x, y, w, h);
+        } else {
+            SetWindowPos(pillHwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
         }
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (pillHwnd_ && IsWindow(pillHwnd_)) {
+            InvalidateRect(pillHwnd_, nullptr, FALSE);
+        }
     }
 
     void Paint(HDC hdc) {
+        if (!pillHwnd_) return;
         RECT rc{};
-        GetClientRect(hwnd_, &rc);
+        GetClientRect(pillHwnd_, &rc);
         const int W = rc.right - rc.left;
         const int H = rc.bottom - rc.top;
         if (W <= 0 || H <= 0) return;
@@ -282,7 +342,7 @@ private:
         DeleteDC(memDC);
     }
 
-    LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    LRESULT PillWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -297,16 +357,8 @@ private:
         }
         case WM_LBUTTONDOWN:
             TurnCapsLockOff();
-            ShowWindow(hwnd, SW_HIDE);
-            visible_ = false;
-            lastMon_ = nullptr;
+            DestroyPillWindow();
             return 0;
-        case WM_TIMER:
-            if (wParam == kTimerId) {
-                SyncNow(false);
-                return 0;
-            }
-            break;
         default:
             break;
         }
@@ -314,10 +366,11 @@ private:
     }
 
     HINSTANCE hInst_ = nullptr;
-    HWND hwnd_ = nullptr;
-    bool classRegistered_ = false;
+    HWND timerHwnd_ = nullptr;
+    HWND pillHwnd_ = nullptr;
+    bool timerClassRegistered_ = false;
+    bool pillClassRegistered_ = false;
     bool enabled_ = false;
-    bool visible_ = false;
     bool excludeFromCapture_ = false;
     CapsLockPos pos_ = CapsLockPos::BottomCenter;
     UINT dpi_ = 96;

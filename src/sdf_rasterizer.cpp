@@ -43,6 +43,7 @@ constexpr int kShapeRowResize   = 33;
 constexpr int kShapeVertText    = 34;
 constexpr int kShapeCopy        = 35;
 constexpr int kShapeAlias       = 36;
+constexpr int kShapeRightArrow  = 37;
 
 constexpr uint8_t kTileCursor    = 1u << 0;
 constexpr uint8_t kTileClick     = 1u << 1;
@@ -904,7 +905,7 @@ float EvalHandLikeRest(int shapeId, Vec2 p, float L, float grip) noexcept {
 float EvalSingleShape(
     int shapeId, Vec2 rel, float L, float rHead, float ca, float sa,
     float morph, float curveSpin, int cursorStyle, float timeSec, float grip, bool growMode,
-    const PrecompDart& dart) noexcept {
+    const PrecompDart& dart, const PrecompDart& rightDart) noexcept {
     (void)curveSpin;
 
     if (IsArrowLikeShape(shapeId)) {
@@ -912,6 +913,7 @@ float EvalSingleShape(
         if (shapeId == kShapeArrow) return dArrow;
         return std::min(dArrow, EvalArrowBadgeSDF(shapeId, rel, L, morph, cursorStyle, timeSec));
     }
+    if (shapeId == kShapeRightArrow) return rightDart.Eval(Vec2{ -rel.x, rel.y });
     if (shapeId == kShapeIBeam) return SdIBeamShape(rel, L, rHead, morph);
     if (shapeId == kShapeNo) return SdNoShape(rel, L, rHead, morph, growMode);
     if (shapeId == kShapeUpArrow) return SdUpArrowShape(rel, L, rHead, morph, growMode);
@@ -963,16 +965,17 @@ float EvalSingleShape(
 }
 
 inline Vec2 ShapeVisualCenter(int shapeId, float L, float arrowCenterOff) noexcept {
-    if (IsArrowLikeShape(shapeId)) return Vec2{ 0.18f * L, 0.36f * L } * arrowCenterOff;
-    if (shapeId == kShapeHand)     return Vec2{ 0.14f * L, 0.44f * L };
-    if (shapeId == kShapeUpArrow)  return Vec2{ 0.0f, 0.44f * L };
+    if (IsArrowLikeShape(shapeId))   return Vec2{ 0.18f * L, 0.36f * L } * arrowCenterOff;
+    if (shapeId == kShapeRightArrow) return Vec2{ -0.18f * L, 0.36f * L };
+    if (shapeId == kShapeHand)       return Vec2{ 0.14f * L, 0.44f * L };
+    if (shapeId == kShapeUpArrow)    return Vec2{ 0.0f, 0.44f * L };
     return Vec2{ 0.0f, 0.0f };
 }
 
 float EvalUnifiedCursorSDF(
     Vec2 rel, float L, float rHead, float ca, float sa, float morph,
     int prevShape, int currShape, float shapeBlend, float curveSpin,
-    int cursorStyle, float timeSec, bool growMode, const PrecompDart& dart) noexcept {
+    int cursorStyle, float timeSec, bool growMode, const PrecompDart& dart, const PrecompDart& rightDart) noexcept {
 
     if (prevShape != currShape && shapeBlend > 0.001f && shapeBlend < 0.999f &&
         IsResizeShape(prevShape) && IsResizeShape(currShape)) {
@@ -1003,7 +1006,7 @@ float EvalUnifiedCursorSDF(
     const bool doBlend = (prevShape != currShape) && (shapeBlend > 0.001f) && (shapeBlend < 0.999f);
     if (!doBlend) {
         const int singleId = (shapeBlend <= 0.001f) ? prevShape : currShape;
-        return EvalSingleShape(singleId, rel, L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart);
+        return EvalSingleShape(singleId, rel, L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart, rightDart);
     }
 
     float arrowCenterOff = (cursorStyle == 2 || cursorStyle == 3) ? 0.0f : 1.0f;
@@ -1012,8 +1015,8 @@ float EvalUnifiedCursorSDF(
     float shapePresence = 1.0f - SmoothStep(0.10f, 0.86f, morph);
     Vec2 centerShift = (cCurr - cPrev) * shapePresence;
 
-    float d0 = EvalSingleShape(prevShape, rel - centerShift * shapeBlend, L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart);
-    float d1 = EvalSingleShape(currShape, rel + centerShift * (1.0f - shapeBlend), L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart);
+    float d0 = EvalSingleShape(prevShape, rel - centerShift * shapeBlend, L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart, rightDart);
+    float d1 = EvalSingleShape(currShape, rel + centerShift * (1.0f - shapeBlend), L, rHead, ca, sa, morph, curveSpin, cursorStyle, timeSec, grip, growMode, dart, rightDart);
     float bridgeBoost = 0.032f * L * std::sin(shapeBlend * kPi) * shapePresence;
     return Lerp(d0, d1, shapeBlend) - bridgeBoost;
 }
@@ -1504,6 +1507,10 @@ void SdfRasterizer::RenderToBuffer(
     const float slashScaleInv = 1.0f / std::max(std::min(rHead, 7.0f * dpi), 1e-4f);
     const Vec3 whiteHot = Lerp(trailCoreRGB, Vec3{ 1.0f, 1.0f, 1.0f }, 0.96f);
     const PrecompDart precompDart = PrecompDart::Build(cursorSize, rHead, ca, sa, morph, curveSpin, cursorStyle, growMode);
+    const PrecompDart rightDart = (prevShape == kShapeRightArrow || currShape == kShapeRightArrow)
+        ? PrecompDart::Build(cursorSize, rHead, std::cos(kRestAngleRad), std::sin(kRestAngleRad),
+                             morph, 0.0f, (cursorStyle == 2 || cursorStyle == 3) ? 1 : cursorStyle, growMode)
+        : PrecompDart{};
     const float shadowEvalCutoff = shadowBlur * 1.5f + 2.0f * dpi;
 
     // 5. Shade ONLY occupied 16x16 tiles (pixel-center sampling: x + 0.5f, y + 0.5f)
@@ -1552,13 +1559,13 @@ void SdfRasterizer::RenderToBuffer(
                     if (nearHead) {
                         dCursor = EvalUnifiedCursorSDF(
                             rel, cursorSize, rHead, ca, sa, morph,
-                            prevShape, currShape, shapeBlend, curveSpin, cursorStyle, timeSec, growMode, precompDart);
+                            prevShape, currShape, shapeBlend, curveSpin, cursorStyle, timeSec, growMode, precompDart, rightDart);
                         // 1-Lipschitz SDF triangle inequality: |d(p - shadowOff) - d(p)| <= |shadowOff| = 1.35*dpi.
                         // Skip the second full SDF evaluation whenever pixel is guaranteed outside shadow blur!
                         if (showArrow && cursorPresence > 0.005f && dCursor < shadowEvalCutoff) {
                             dShadow = EvalUnifiedCursorSDF(
                                 rel - shadowOff, cursorSize, rHead, ca, sa, morph,
-                                prevShape, currShape, shapeBlend, curveSpin, cursorStyle, timeSec, growMode, precompDart);
+                                prevShape, currShape, shapeBlend, curveSpin, cursorStyle, timeSec, growMode, precompDart, rightDart);
                         }
                     }
 

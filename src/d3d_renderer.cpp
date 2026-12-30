@@ -216,6 +216,10 @@ ShapeNormBounds ComputeNormalizedShapeBounds(CursorShape shape, CursorStyle styl
         return { -0.47f, 0.47f, -0.47f, 0.47f };
     case CursorShape::UpArrow:
         return { -0.36f, 0.36f, -0.04f, 1.04f };
+    case CursorShape::RightArrow: {
+        const auto b = arrowBase();
+        return { -b.maxX, -b.minX, b.minY, b.maxY };
+    }
     default:
         return { -0.60f, 0.60f, -0.60f, 0.60f };
     }
@@ -619,8 +623,12 @@ bool D3DRenderer::SetCaptureExclusion(bool excludeFromCapture) {
     excludeFromCapture_ = excludeFromCapture;
 
     bool anyApplied = false;
-    for (HWND hwnd : overlayHwnds_) {
+    for (size_t i = 0; i < overlayHwnds_.size(); ++i) {
+        HWND hwnd = overlayHwnds_[i];
         if (!hwnd || !IsWindow(hwnd)) continue;
+        // Avoid calling SetWindowDisplayAffinity on hidden secondary tiles (Win11 DWM ghosting);
+        // CommitLayeredWindow applies the current affinity unconditionally whenever a tile is shown.
+        if (i < overlayWindowShown_.size() && !overlayWindowShown_[i]) continue;
         DWORD curAff = WDA_NONE;
         const bool gotAff = (GetWindowDisplayAffinity(hwnd, &curAff) != FALSE);
         if (stateChanged || !gotAff || curAff != desiredAff) {
@@ -668,9 +676,13 @@ void D3DRenderer::SetOverlaySuspended(bool suspended) {
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
 #endif
             if (excludeFromCapture_) {
+                // Re-apply unconditionally after SW_HIDE -> SW_SHOWNOACTIVATE so Win10 DWM
+                // re-binds WDA_EXCLUDEFROMCAPTURE to the restored layered window surface.
+                SetWindowDisplayAffinity(hwnd0, WDA_EXCLUDEFROMCAPTURE);
+            } else {
                 DWORD curAff = WDA_NONE;
-                if (!GetWindowDisplayAffinity(hwnd0, &curAff) || curAff != WDA_EXCLUDEFROMCAPTURE) {
-                    SetWindowDisplayAffinity(hwnd0, WDA_EXCLUDEFROMCAPTURE);
+                if (GetWindowDisplayAffinity(hwnd0, &curAff) && curAff != WDA_NONE) {
+                    SetWindowDisplayAffinity(hwnd0, WDA_NONE);
                 }
             }
         }
@@ -779,9 +791,13 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         overlayWindowShown_[windowIdx] = true;
         if (excludeFromCapture_) {
+            // Unconditionally re-apply when revealing a hidden tile (do not skip on GetWindowDisplayAffinity
+            // returning cached 0x11, as Win10 DWM can lose capture exclusion across SW_HIDE/SW_SHOW transitions).
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        } else {
             DWORD curAff = WDA_NONE;
-            if (!GetWindowDisplayAffinity(hwnd, &curAff) || curAff != WDA_EXCLUDEFROMCAPTURE) {
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            if (GetWindowDisplayAffinity(hwnd, &curAff) && curAff != WDA_NONE) {
+                SetWindowDisplayAffinity(hwnd, WDA_NONE);
             }
         }
         moveOnly = false;
@@ -801,6 +817,11 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
     bf.AlphaFormat = AC_SRC_ALPHA;
     POINT ptSrc{ 0, 0 };
     if (UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA)) {
+        // On Win10, re-apply WDA_EXCLUDEFROMCAPTURE right after the first committed ULW_ALPHA
+        // surface on a newly shown tile so DWM binds exclusion to the live layered bitmap.
+        if (wasHidden && excludeFromCapture_) {
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
         return true;
     }
 
@@ -813,7 +834,11 @@ bool D3DRenderer::CommitLayeredWindow(size_t windowIdx, POINT ptDst, SIZE sz, bo
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     if (windowIdx < overlayWindowShown_.size()) overlayWindowShown_[windowIdx] = true;
     SetWindowPos(hwnd, HWND_TOPMOST, ptDst.x, ptDst.y, sz.cx, sz.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-    return UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
+    const bool recovered = UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
+    if (recovered && excludeFromCapture_) {
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
+    return recovered;
 }
 
 void D3DRenderer::SubmitTransparentOneByOne(size_t windowIdx) {
@@ -832,7 +857,13 @@ void D3DRenderer::SubmitTransparentOneByOne(size_t windowIdx) {
     bf.BlendOp = AC_SRC_OVER;
     bf.SourceConstantAlpha = 255;
     bf.AlphaFormat = AC_SRC_ALPHA;
+    const bool firstCommit = !overlayCommittedBlank_[windowIdx] && !overlayHasContent_[windowIdx];
     UpdateLayeredWindow(hwnd, screenDC_, &ptDst, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA);
+    if (firstCommit && excludeFromCapture_ &&
+        (windowIdx >= overlayWindowShown_.size() || overlayWindowShown_[windowIdx])) {
+        // Bind WDA_EXCLUDEFROMCAPTURE after the initial ULW_ALPHA surface is created while still visible.
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
     if (windowIdx > 0 && windowIdx < overlayWindowShown_.size() && overlayWindowShown_[windowIdx]) {
         ShowWindow(hwnd, SW_HIDE);
         overlayWindowShown_[windowIdx] = false;

@@ -268,6 +268,49 @@ int main() {
             CHECK(!fc::ConfigManager::ParseHotkeySpec("", mods, vk));
         }
 
+        // 2g. Issue #87: Switching default Invert to Fixed Color with white/light colors must
+        // restore v2.5.2 soft colored glow/shadow (never stale dark Invert shadow or dark trail outline).
+        {
+            fc::AppConfig whiteFixed{};
+            CHECK(whiteFixed.basePreset == fc::ThemePreset::Invert);
+            whiteFixed.invertMode = fc::InvertMode::Off;
+            whiteFixed.realInvertCursor = false;
+            whiteFixed.rainbowCursor = false;
+            whiteFixed.customColorHex = "#FFFFFF";
+            whiteFixed.customAccentHex = "#FFFFFF";
+            whiteFixed.customTrailHex = "#FFFFFF";
+            whiteFixed.SyncPresetFromValues();
+            const fc::ThemeColors wt = whiteFixed.ResolveTheme();
+            CHECK(std::abs(wt.arrowShadow.r - 0.45f) < 0.01f);
+            CHECK(std::abs(wt.arrowShadow.g - 0.45f) < 0.01f);
+            CHECK(std::abs(wt.arrowShadow.b - 0.45f) < 0.01f);
+            CHECK(std::abs(wt.arrowShadow.a - 0.38f) < 0.01f);
+            CHECK(std::abs(wt.trailEdge.r - 1.0f) < 0.01f);
+            CHECK(std::abs(wt.trailEdge.g - 1.0f) < 0.01f);
+            CHECK(std::abs(wt.trailEdge.b - 1.0f) < 0.01f);
+            CHECK(std::abs(wt.trailEdge.a - 0.48f) < 0.01f);
+
+            fc::AppConfig cyanFixed{};
+            cyanFixed.invertMode = fc::InvertMode::Off;
+            cyanFixed.realInvertCursor = false;
+            cyanFixed.rainbowCursor = false;
+            cyanFixed.customColorHex = "#F2FAFF";
+            cyanFixed.customAccentHex = "#47A3FA";
+            cyanFixed.customTrailHex = "#B8E3FF";
+            cyanFixed.SyncPresetFromValues();
+            const fc::ThemeColors ct = cyanFixed.ResolveTheme();
+            CHECK(ct.arrowShadow.b > ct.arrowShadow.r + 0.25f);
+            CHECK(std::abs(ct.arrowShadow.a - 0.38f) < 0.01f);
+            CHECK(ct.trailEdge.b > ct.trailEdge.r + 0.50f);
+            CHECK(std::abs(ct.trailEdge.a - 0.48f) < 0.01f);
+
+            // Default Invert with active invertMode still keeps crisp dual-polarity dark outline/shadow
+            fc::AppConfig defInvert{};
+            const fc::ThemeColors inv = defInvert.ResolveTheme();
+            CHECK(inv.arrowShadow.a > 0.50f);
+            CHECK(inv.trailEdge.r < 0.15f && inv.trailEdge.g < 0.15f && inv.trailEdge.b < 0.20f);
+        }
+
         fs::remove_all(tmpDir, ec);
     }
 

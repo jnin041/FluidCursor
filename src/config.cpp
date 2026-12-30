@@ -885,7 +885,9 @@ ThemeColors AppConfig::ResolveTheme() const {
         tb = cb * 0.65f + ab * 0.35f;
     }
 
-    const float trailLuma = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
+    const float fillLuma   = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+    const float accentLuma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
+    const float trailLuma  = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
 
     ThemeColors t{};
     switch (effectiveBase) {
@@ -930,19 +932,43 @@ ThemeColors AppConfig::ResolveTheme() const {
         break;
 
     case ThemePreset::Invert:
-    default:
-        t.arrowFill       = { cr, cg, cb, std::min(0.86f, arrowOpacity) };
-        t.arrowRim        = { ar, ag, ab, 0.98f };
-        t.arrowShadow     = { 0.02f, 0.02f, 0.04f, 0.56f };
-        t.trailCore       = { tr, tg, tb, 1.0f };
-        if (trailLuma > 0.65f) {
-            t.trailEdge   = { 0.08f, 0.10f, 0.15f, 0.62f };
+    default: {
+        // Keep dual-polarity heavy contrast ONLY when real-time invert is active OR the user
+        // retains Invert's dark-fill / white-rim / light-trail palette. When switching to Fixed
+        // color or Rainbow with light/custom colors (#87), restore v2.5.2's soft luminous glow!
+        const bool useDualPolarityInvert =
+            (invertMode != InvertMode::Off) ||
+            (fillLuma < 0.30f && accentLuma > 0.88f && trailLuma > 0.75f);
+        if (useDualPolarityInvert) {
+            t.arrowFill       = { cr, cg, cb, std::min(0.86f, arrowOpacity) };
+            t.arrowRim        = { ar, ag, ab, 0.98f };
+            t.arrowShadow     = { 0.02f, 0.02f, 0.04f, 0.56f };
+            t.trailCore       = { tr, tg, tb, 1.0f };
+            if (trailLuma > 0.65f && accentLuma > 0.85f) {
+                t.trailEdge   = { 0.08f, 0.10f, 0.15f, 0.62f };
+            } else {
+                t.trailEdge   = { ar, ag, ab, 0.48f };
+            }
+            t.trailAlphaScale = 1.12f;
+            t.glowBoost       = std::max(glowStrength, 0.30f);
         } else {
-            t.trailEdge   = { ar, ag, ab, 0.48f };
+            float rimR = ar, rimG = ag, rimB = ab, rimA = 0.82f;
+            if (fillLuma < 0.25f) {
+                rimR = std::max(ar, 0.85f);
+                rimG = std::max(ag, 0.85f);
+                rimB = std::max(ab, 0.85f);
+                rimA = 0.88f;
+            }
+            t.arrowFill       = { cr, cg, cb, arrowOpacity };
+            t.arrowRim        = { rimR, rimG, rimB, rimA };
+            t.arrowShadow     = { ar * 0.45f, ag * 0.45f, ab * 0.45f, 0.38f };
+            t.trailCore       = { tr, tg, tb, 1.0f };
+            t.trailEdge       = { ar, ag, ab, 0.48f };
+            t.trailAlphaScale = 1.20f;
+            t.glowBoost       = std::max(glowStrength, 0.32f);
         }
-        t.trailAlphaScale = 1.12f;
-        t.glowBoost       = std::max(glowStrength, 0.30f);
         break;
+    }
     }
 
     if (trailStyle == TrailStyle::Neon) {

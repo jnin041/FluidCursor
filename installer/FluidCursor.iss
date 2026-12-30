@@ -213,18 +213,61 @@ begin
   Result := '';
 end;
 
-procedure CleanupAutoStartIfPointingToApp;
+procedure CleanupAutoStartIfPointingTo(const ExePath: string);
 var
-  CurVal, AppExe: string;
+  CurVal, TargetExe: string;
 begin
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FluidCursor', CurVal) then
   begin
-    AppExe := Lowercase(ExpandConstant('{app}\{#MyAppExeName}'));
-    if Pos(AppExe, Lowercase(CurVal)) > 0 then
+    TargetExe := Lowercase(ExePath);
+    if Pos(TargetExe, Lowercase(CurVal)) > 0 then
     begin
       RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'FluidCursor');
     end;
   end;
+end;
+
+procedure CleanupAutoStartIfPointingToApp;
+begin
+  CleanupAutoStartIfPointingTo(ExpandConstant('{app}\{#MyAppExeName}'));
+end;
+
+{ Issue #86: If the user previously enabled standalone one-click UIAccess from a custom/portable
+  install, FluidCursor created a non-installer copy in C:\Program Files\FluidCursor (no unins000.exe).
+  When installing/upgrading to another folder, migrate any config.json to %APPDATA%\FluidCursor and
+  remove the stale Program Files copy so two versions never coexist. }
+procedure CleanupStaleProgramFilesUIAccessCopy;
+var
+  PfDir, PfExe, PfCfg, AppDataDir, DstCfg: string;
+begin
+  PfDir := ExpandConstant('{commonpf64}\{#MyAppName}');
+  if NormalizePath(ExpandConstant('{app}')) = NormalizePath(PfDir) then
+    Exit;
+
+  PfExe := PfDir + '\{#MyAppExeName}';
+  if (not FileExists(PfExe)) or FileExists(PfDir + '\unins000.exe') then
+    Exit;
+
+  PfCfg := PfDir + '\config.json';
+  AppDataDir := ExpandConstant('{userappdata}\{#MyAppName}');
+  DstCfg := AppDataDir + '\config.json';
+  if FileExists(PfCfg) and (not FileExists(DstCfg)) then
+  begin
+    ForceDirectories(AppDataDir);
+    CopyFile(PfCfg, DstCfg, False);
+  end;
+
+  if not WizardIsTaskSelected('autostart') then
+  begin
+    CleanupAutoStartIfPointingTo(PfExe);
+  end;
+
+  DeleteFile(PfExe);
+  if FileExists(PfCfg) and FileExists(DstCfg) then
+    DeleteFile(PfCfg);
+  if DirExists(PfDir + '\locales') then
+    DelTree(PfDir + '\locales', True, True, True);
+  RemoveDir(PfDir);
 end;
 
 procedure RunHelperInTemp(const Args: string);
@@ -254,6 +297,8 @@ begin
     begin
       CleanupAutoStartIfPointingToApp;
     end;
+
+    CleanupStaleProgramFilesUIAccessCopy;
 
     TargetExe := ExpandConstant('{app}\{#MyAppExeName}');
     if WizardIsTaskSelected('uiaccess') and IsTargetInProgramFiles then

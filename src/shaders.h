@@ -74,6 +74,7 @@ static const int SHAPE_ROW_RESIZE  = 33;
 static const int SHAPE_VERT_TEXT   = 34;
 static const int SHAPE_COPY        = 35;
 static const int SHAPE_ALIAS       = 36;
+static const int SHAPE_RIGHT_ARROW = 37;
 
 struct VSOut
 {
@@ -1106,6 +1107,12 @@ float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrow
         return min(dArrow, EvalArrowBadgeSDF(shapeId, rel, L, morph, cursorStyle, timeSec));
     }
     [branch]
+    if (shapeId == SHAPE_RIGHT_ARROW)
+    {
+        int rStyle = (cursorStyle == 2 || cursorStyle == 3) ? 1 : cursorStyle;
+        return sdArrowShape(float2(-rel.x, rel.y), L, rHead, -2.0245819, morph, 0.0, rStyle, growMode);
+    }
+    [branch]
     if (shapeId == SHAPE_IBEAM)
     {
         return sdIBeamShape(rel, L, rHead, morph);
@@ -1211,9 +1218,10 @@ float EvalSingleShape(int shapeId, float2 rel, float L, float rHead, float arrow
 
 float2 ShapeVisualCenter(int shapeId, float L, float arrowCenterOff)
 {
-    if (IsArrowLikeShape(shapeId)) return float2(0.18 * L, 0.36 * L) * arrowCenterOff;
-    if (shapeId == SHAPE_HAND)     return float2(0.14 * L, 0.44 * L);
-    if (shapeId == SHAPE_UPARROW)  return float2(0.0, 0.44 * L);
+    if (IsArrowLikeShape(shapeId))    return float2(0.18 * L, 0.36 * L) * arrowCenterOff;
+    if (shapeId == SHAPE_RIGHT_ARROW) return float2(-0.18 * L, 0.36 * L);
+    if (shapeId == SHAPE_HAND)        return float2(0.14 * L, 0.44 * L);
+    if (shapeId == SHAPE_UPARROW)     return float2(0.0, 0.44 * L);
     return float2(0.0, 0.0);
 }
 

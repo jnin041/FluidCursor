@@ -219,6 +219,8 @@ int MatchFilenameToSlot(const std::wstring& stemLower) {
         return static_cast<int>(CursorShape::Help);
     if (has(L"uparrow") || has(L"alternate") || has(L"alt") || has(L"up"))
         return static_cast<int>(CursorShape::UpArrow);
+    if (has(L"rightarrow") || has(L"right_ptr") || has(L"margin"))
+        return static_cast<int>(CursorShape::RightArrow);
     if (has(L"pin") || has(L"location"))
         return static_cast<int>(CursorShape::Pin);
     if (has(L"person") || has(L"user"))
