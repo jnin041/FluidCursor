@@ -1591,19 +1591,22 @@ float4 ShadeCursor(VSOut inp, int firstSegment, int endSegment)
                 if (slashParams.z > 0.0)
                     blade = max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi));
 
+                float candPhase = 0.0;
                 if (trailStyle == 4)
                 {
                     float sArc = ((float)i + h) * invSeg;
                     float wave = sin(sArc * 16.0 - timeSec * 7.5 + dRaw * 0.14 / max(dpi, 0.5));
                     rSeg *= (1.0 + 0.24 * wave * (1.0 - sArc * 0.35));
                     // Analytical fluid curl-ripple along ribbon + iridescent phase
-                    fluidPhase = sArc * 5.2 - timeSec * 2.8 + wave * 0.65;
+                    candPhase = sArc * 5.2 - timeSec * 2.8 + wave * 0.65;
                 }
 
                 float dSeg = dRaw - rSeg;
                 float sArc = ((float)i + h) * invSeg;
-                float phaseSeg = (trailStyle == 4) ? fluidPhase : 0.0;
-                SelectRibbonHalo(dSeg, aSeg, sArc, phaseSeg,
+                // The candidate phase must stay separate from the accumulator:
+                // SelectRibbonHalo returns early for a farther segment, and would
+                // otherwise leave the phase of that rejected candidate behind.
+                SelectRibbonHalo(dSeg, aSeg, sArc, candPhase,
                                  trailGlowDist, trailGlowSurfaceAlpha, trailArcGrad, fluidPhase);
                 crossTrail = min(crossTrail, dRaw / max(rSeg, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dSeg);
