@@ -1322,6 +1322,32 @@ float4 SlashLight(float2 rel, float blade, float radius, float dpi)
 }
 )HLSL";
 
+inline constexpr const char* kTrailHaloHLSL = R"HLSL(
+// Prefer the surface nearest the sample. The epsilon tie blends only
+// coincident candidates; a larger difference switches to the other branch.
+void SelectRibbonHalo(float d, float alpha, float arc, float phase,
+                      inout float bestD, inout float bestAlpha,
+                      inout float bestArc, inout float bestPhase)
+{
+    const float kTie = 1e-5;
+    float delta = d - bestD;
+    if (delta > kTie) return;
+    if (delta < -kTie)
+    {
+        bestD = d;
+        bestAlpha = alpha;
+        bestArc = arc;
+        bestPhase = phase;
+        return;
+    }
+    float w = 0.5 + delta / (2.0 * kTie);
+    bestAlpha = lerp(bestAlpha, alpha, w);
+    bestArc = lerp(bestArc, arc, w);
+    bestPhase = lerp(bestPhase, phase, w);
+    bestD += delta * 0.5;
+}
+)HLSL";
+
 inline constexpr const char* kFluidCursorHLSL_Part3 = R"HLSL(
 float4 ShadeCursor(VSOut inp, int firstSegment, int endSegment)
 {
@@ -1434,6 +1460,8 @@ float4 ShadeCursor(VSOut inp, int firstSegment, int endSegment)
     float crossTrail = 1.0;
     float trailGlowAlpha = 0.0;
     float trailArcGrad = 0.0;
+    float trailGlowDist = 1e6;
+    float trailGlowSurfaceAlpha = 0.0;
     float dTrailNear = 1e6;
     float trailNearAlpha = 0.0;
     float fluidPhase = 0.0;
@@ -1563,33 +1591,26 @@ float4 ShadeCursor(VSOut inp, int firstSegment, int endSegment)
                 if (slashParams.z > 0.0)
                     blade = max(blade, BladeCoverage(dRaw, rSeg, aSeg, dpi));
 
+                float candPhase = 0.0;
                 if (trailStyle == 4)
                 {
-                    // Analytical fluid curl-ripple along ribbon + iridescent phase
                     float sArc = ((float)i + h) * invSeg;
                     float wave = sin(sArc * 16.0 - timeSec * 7.5 + dRaw * 0.14 / max(dpi, 0.5));
                     rSeg *= (1.0 + 0.24 * wave * (1.0 - sArc * 0.35));
-                    float candidateCov = (1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dRaw - rSeg)) * aSeg;
-                    if (candidateCov >= trailCoreAlpha)
-                    {
-                        fluidPhase = sArc * 5.2 - timeSec * 2.8 + wave * 0.65;
-                    }
+                    // Analytical fluid curl-ripple along ribbon + iridescent phase
+                    candPhase = sArc * 5.2 - timeSec * 2.8 + wave * 0.65;
                 }
 
                 float dSeg = dRaw - rSeg;
+                float sArc = ((float)i + h) * invSeg;
+                // The candidate phase must stay separate from the accumulator:
+                // SelectRibbonHalo returns early for a farther segment, and would
+                // otherwise leave the phase of that rejected candidate behind.
+                SelectRibbonHalo(dSeg, aSeg, sArc, candPhase,
+                                 trailGlowDist, trailGlowSurfaceAlpha, trailArcGrad, fluidPhase);
                 crossTrail = min(crossTrail, dRaw / max(rSeg, 0.5));
                 float cov = 1.0 - smoothstep(-aaTrail * 0.55, aaTrail * 0.95, dSeg);
                 trailCoreAlpha = max(trailCoreAlpha, cov * aSeg);
-
-                float gCov = exp(-max(dSeg, 0.0) / max(glowRadius * 0.48, 1.0)) *
-                             (1.0 - smoothstep(0.0, glowRadius, dSeg));
-                float gVal = gCov * aSeg;
-                if (gVal >= trailGlowAlpha)
-                {
-                    trailGlowAlpha = gVal;
-                    if (hasGlowGrad)
-                        trailArcGrad = ((float)i + h) * invSeg;
-                }
 
                 if (i < 5 && dSeg < dTrailNear)
                 {
@@ -1597,6 +1618,13 @@ float4 ShadeCursor(VSOut inp, int firstSegment, int endSegment)
                     trailNearAlpha = aSeg;
                 }
             }
+        }
+        if (trailStyle != 2 && trailGlowDist < glowRadius)
+        {
+            // Decide coverage after selection so tile ranges cannot change its peak.
+            float gCov = exp(-max(trailGlowDist, 0.0) / max(glowRadius * 0.48, 1)) *
+                         (1.0 - smoothstep(0.0, glowRadius, trailGlowDist));
+            trailGlowAlpha = gCov * trailGlowSurfaceAlpha;
         }
     }
 
@@ -1871,6 +1899,7 @@ inline std::string GetFluidCursorHLSL() {
     src += kExtraShapesHLSL_PanEdge;
     src += kExtraShapesHLSL_PartB;
     src += kSlashHLSL;
+    src += kTrailHaloHLSL;
     src += kFluidCursorHLSL_Part3;
     src += kFluidCursorHLSL_Part4;
     return src;
