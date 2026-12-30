@@ -20,26 +20,30 @@ A lightweight, ultra-smooth desktop cursor overlay built with **C++23 and 2D sig
 
 ### Settings UI
 
-| Appearance | Motion | Engine & System |
+| Cursor | Trail | Animation |
 | :---: | :---: | :---: |
-| ![Appearance Settings](docs/ui_appearance.png) | ![Motion Settings](docs/ui_motion.png) | ![Engine Settings](docs/ui_engine.png) |
+| ![Cursor Settings](docs/ui_appearance.png) | ![Trail Settings](docs/ui_trail.png) | ![Animation Settings](docs/ui_motion.png) |
+
+| Rendering | System |
+| :---: | :---: |
+| ![Rendering Settings](docs/ui_engine.png) | ![System Settings](docs/ui_system.png) |
 
 ---
 
 ## Highlights
 
 - **Unified 2D SDF Liquid Morphing**
-  - **37 System & App Cursor Shapes**: Adapts arrow, pointing hand, I-Beam, 4-axis window resize arrows, crosshair, 4-way move, animated `AppStarting` / `Wait` spinners, Chromium/Qt open & closed grab hands, middle-click autoscroll pan indicators, zoom lenses, spreadsheet cell crosses, and drag badges. Unrecognized custom app cursors (e.g., art brushes or game reticles) remain native.
+  - **38 System & App Cursor Shapes**: Adapts arrow, pointing hand, I-Beam, right-pointing line-selection margin arrow, 4-axis window resize arrows, crosshair, 4-way move, animated `AppStarting` / `Wait` spinners, Chromium/Qt open & closed grab hands, middle-click autoscroll pan indicators, zoom lenses, spreadsheet cell crosses, and drag badges. Unrecognized custom app cursors (e.g., art brushes or game reticles) remain native.
   - **Seamless Cross-Shape Transitions**: 145 ms cubic-eased SDF morphing with zero-jump reversal and shortest-arc angle rotation when gliding along window borders and corners.
   - **Zero Micro-Jitter at Rest**: Stationary and slow aiming keeps the resting cursor sharp with zero trail; fast sweeps melt smoothly into a centripetal Catmull-Rom spline (up to 128 nodes) using either velocity-driven trails or **physical per-frame shutter motion blur**.
 - **Modern Fluent Settings UI & Deep Customization**
-  - **Dark / Light Adaptive Native UI**: Three-tab layout (*Appearance*, *Motion*, *Engine & System*) with live SDF-rendered graphical preview cards and a custom theme-matched language picker.
-  - **5 Built-In Visual Presets + Automatic Custom Mode**: One-click switching between *Ice Blue*, *Minimal Silver*, *Neon Fluid*, *Obsidian*, and *Adaptive B/W*; editing any visual or motion parameter automatically switches to *Custom* while keeping all your values intact.
+  - **Dark / Light Adaptive 5-Tab Native UI**: Cleanly organized across *Cursor*, *Trail*, *Animation*, *Rendering*, and *System* (`1`–`5` shortcuts), with a pinned real-time SDF preview stage, preset picker, **32-step Undo (`Ctrl+Z`)**, inline numeric slider input, and a custom theme-matched language picker.
+  - **5 Built-In Visual Presets + Personal Profile**: One-click switching between *Adaptive Invert*, *Minimal Silver*, *Ice Blue*, *Obsidian*, and *Neon Fluid*, plus a dedicated **Save / Update / Apply / Delete Personal Profile** slot; editing any visual or motion parameter automatically marks the preset as modified while keeping your settings intact.
   - **8 Pointer Modes**: `skydive`, `classic`, `osu`, `dot`, `paperplane` (two-tone folded origami), `lightning`, `native` (keep OS pointer + overlay trail only), and `customskin` (import `.cur`, animated `.ani`, or `.png` skins with automatic cursor-pack folder discovery and manual X/Y click-point offset calibration).
   - **5 Trail Styles + Speed Effects + Glow Gradient**: `comet`, `neon`, `beads`, `minimal`, and `fluid` (iridescent vortex), independent toggles for **Speed Colors**, **Space Slash**, **Spark Particles**, **Enable Trail**, **Enable Morph**, **Breathing Glow**, adjustable **Glow Width (`30%–300%`)**, and optional **2-color glow gradient**.
   - **Subpixel Anti-Aliased Real-Time Invert**: Samples desktop pixels asynchronously off-thread (`512×512` screen-space patch) to invert the background beneath the cursor at full subpixel sharpness—zero 1-bit jagged edges and zero frame drops.
   - **0 ms Hardware Cursor & Remote Streaming Support**: Optional 32bpp ARGB hardware pointer mode with automatic DPI matching locally and automatic switching with independent scaling for Parsec / RDP sessions (plus virtual display support such as Apollo SudoVDA).
-  - **Everyday Ergonomics**: Shake-to-locate enlargement, idle auto-hide (`1–30 s`, 0% CPU/GPU while hidden), optional capture exclusion (`WDA_EXCLUDEFROMCAPTURE`, disabled by default for full NVIDIA Instant Replay compatibility), live hotkey rebinding, tray icon hiding, and per-process auto-pause blacklist (`disabledProcesses`).
+  - **Everyday Ergonomics**: Shake-to-locate enlargement, optional Caps Lock indicator pill, idle auto-hide (`1–300 s`, 0% CPU/GPU while hidden), optional capture exclusion (`WDA_EXCLUDEFROMCAPTURE`, disabled by default for full NVIDIA Instant Replay compatibility), live hotkey rebinding, tray icon hiding, and a visual per-app auto-pause picker (`disabledProcesses`).
 - **Hybrid CPU + D3D11 Compute Tile Engine**
   - Divides active dirty regions into 16×16 pixel tiles, updating only pixels touched by the pointer, trail, or click ripple via disjoint `UpdateLayeredWindow` tiles.
   - Supports **CPU + GPU Hybrid** (default, ~11 MB VRAM), **CPU-only** (~5 MB RAM, 0 VRAM, `d3d11.dll` unloaded), and **GPU-first** with instant same-frame CPU fallback.
@@ -66,7 +70,7 @@ A lightweight, ultra-smooth desktop cursor overlay built with **C++23 and 2D sig
 
 ### Choosing a Render Mode (Windows)
 
-Open Settings (`Ctrl + Alt + S`) → **Engine**:
+Open Settings (`Ctrl + Alt + S`) → **Rendering**:
 
 | Mode | `cpuRendering` | `gpuAcceleration` | Behavior |
 | --- | :---: | :---: | --- |
@@ -127,7 +131,7 @@ Portable Windows installs read and save `config.json` next to `FluidCursor.exe`.
 
 ## System UI Overlay (UIAccess Mode)
 
-Standard portable builds render above the taskbar, tray popups, Windows Settings, and regular apps without administrator rights. To also draw above the **Start Menu, Quick Settings, Taskbar Search, Alt+Tab / Task View, and system IME candidate windows**, open Settings → **Engine** and click **Enable overlay** (embeds the `uiAccess="true"` manifest via pure Win32 APIs and signs a local-only self-signed certificate into `C:\Program Files\FluidCursor`—no Windows SDK required, and fully uninstallable from Settings at any time).
+Standard portable builds render above the taskbar, tray popups, Windows Settings, and regular apps without administrator rights. To also draw above the **Start Menu, Quick Settings, Taskbar Search, Alt+Tab / Task View, and system IME candidate windows**, open Settings → **Rendering** and click **Enable overlay** (embeds the `uiAccess="true"` manifest via pure Win32 APIs and signs a local-only self-signed certificate into `C:\Program Files\FluidCursor`—no Windows SDK required, and fully uninstallable from Settings at any time).
 
 Command-line install / uninstall scripts are also included:
 

@@ -7,8 +7,8 @@
 
 namespace fc {
 
-inline constexpr const wchar_t* kAppVersionW = L"2.6.0";
-inline constexpr const char* kAppVersionA = "2.6.0";
+inline constexpr const wchar_t* kAppVersionW = L"2.7.0";
+inline constexpr const char* kAppVersionA = "2.7.0";
 
 // Standard upper-left pointer rest orientation (-116 deg in screen Y-down coords)
 inline constexpr float kRestAngleRad = -2.0245819f;
@@ -73,31 +73,32 @@ enum class ParamId : int {
     RemoteCursorScalePct,
     CustomSkinOffsetX,
     CustomSkinOffsetY,
+    ArrowOpacityPct,
     Count
 };
 
 struct ParamRange {
     float minVal;
     float maxVal;
-    float sliderMaxVal;
     float step;
 };
 
 constexpr ParamRange kParamRanges[static_cast<int>(ParamId::Count)] = {
-    {  12.0f,   56.0f,   56.0f,  1.0f }, // ArrowSize (px)
-    {  30.0f,  300.0f,  300.0f, 10.0f }, // GlowWidth (%)
-    {   3.0f,   32.0f,   32.0f,  0.5f }, // TrailWidth (px)
-    {  60.0f,  600.0f,  600.0f,  5.0f }, // TrailDurationMs (ms)
-    {   5.0f,  100.0f,  100.0f,  1.0f }, // TrailOpacityPct (%)
-    {  12.0f,  128.0f,  128.0f,  4.0f }, // MaxTrailNodes
-    {  40.0f, 1200.0f, 1200.0f, 10.0f }, // MorphStartSpeed (px/s)
-    { 160.0f, 4000.0f, 2400.0f, 20.0f }, // MorphFullSpeed (px/s)
-    {  15.0f,  300.0f,  300.0f,  5.0f }, // MorphInMs (ms)
-    {  30.0f,  500.0f,  500.0f,  5.0f }, // MorphOutMs (ms)
-    {   0.0f,  300.0f,   60.0f,  1.0f }, // AutoHideDelaySec (s)
-    {  20.0f,  250.0f,  250.0f,  5.0f }, // RemoteCursorScalePct (%)
-    { -60.0f,   60.0f,   60.0f,  1.0f }, // CustomSkinOffsetX (px)
-    { -60.0f,   60.0f,   60.0f,  1.0f }  // CustomSkinOffsetY (px)
+    {  12.0f,   56.0f,  1.0f }, // ArrowSize (px)
+    {  30.0f,  300.0f, 10.0f }, // GlowWidth (%)
+    {   3.0f,   32.0f,  0.5f }, // TrailWidth (px)
+    {  60.0f,  600.0f,  5.0f }, // TrailDurationMs (ms)
+    {   5.0f,  100.0f,  1.0f }, // TrailOpacityPct (%)
+    {  12.0f,  128.0f,  4.0f }, // MaxTrailNodes
+    {  40.0f, 1200.0f, 10.0f }, // MorphStartSpeed (px/s)
+    { 160.0f, 4000.0f, 20.0f }, // MorphFullSpeed (px/s)
+    {  15.0f,  300.0f,  5.0f }, // MorphInMs (ms)
+    {  30.0f,  500.0f,  5.0f }, // MorphOutMs (ms)
+    {   0.0f,  300.0f,  1.0f }, // AutoHideDelaySec (s)
+    {  20.0f,  250.0f,  5.0f }, // RemoteCursorScalePct (%)
+    { -60.0f,   60.0f,  1.0f }, // CustomSkinOffsetX (px)
+    { -60.0f,   60.0f,  1.0f }, // CustomSkinOffsetY (px)
+    {  20.0f,  100.0f,  1.0f }  // ArrowOpacity (%)
 };
 
 struct ColorRGBA {
@@ -119,6 +120,7 @@ struct ThemeColors {
 };
 
 struct SavedProfile {
+    bool operator==(const SavedProfile&) const = default;
     bool valid = false;
     ThemePreset basePreset = ThemePreset::Invert;
     CursorStyle cursorStyle = CursorStyle::Skydive;
@@ -158,6 +160,8 @@ struct SavedProfile {
 };
 
 struct AppConfig {
+    bool operator==(const AppConfig&) const = default;
+    void RestoreDefaults();
     std::string language = "auto";
     ThemePreset preset = ThemePreset::Invert;
     ThemePreset basePreset = ThemePreset::Invert; // Visual styling source preserved across single-field edits
@@ -232,6 +236,7 @@ struct AppConfig {
     ThemePreset DetectMatchingPreset() const;
     void SyncPresetFromValues();
     std::wstring FormatActivePresetLabel() const;
+    SavedProfile CurrentProfile() const;
     void SaveCurrentToProfile();
     bool ApplySavedProfile();
     void ClearSavedProfile();
@@ -242,7 +247,7 @@ public:
     explicit ConfigManager(const std::wstring& path);
 
     bool Load();
-    bool Save(bool forceOverwrite = false) const;
+    bool Save(bool forceOverwrite = false);
     bool EnsureFileExistsForOpen();
     // Returns true if file timestamp changed and valid config was reloaded
     bool PollHotReload();
@@ -272,13 +277,13 @@ public:
 private:
     void TouchWriteTime();
 
-    mutable std::wstring path_;
+    std::wstring path_;
     AppConfig config_;
     std::vector<std::pair<std::string, std::string>> unknownTopFields_;
     FILETIME lastWriteTime_{};
     bool hasWriteTime_ = false;
-    mutable bool autoSavePaused_ = false;
-    mutable bool lastSaveFailed_ = false;
+    bool autoSavePaused_ = false;
+    bool lastSaveFailed_ = false;
     int hotReloadFailCount_ = 0;
     FILETIME failedWriteTime_{};
     bool hasFailedWriteTime_ = false;

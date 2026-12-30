@@ -138,6 +138,8 @@ int main() {
 
             // Auto-save paused: normal Save() refuses to clobber broken config.json
             CHECK(!brokenMgr.Save(false));
+            CHECK(!brokenMgr.ResetToDefaults());
+            CHECK(brokenMgr.IsAutoSavePaused());
             // EnsureFileExistsForOpen() MUST NOT overwrite an existing broken file!
             CHECK(brokenMgr.EnsureFileExistsForOpen());
             {
@@ -149,6 +151,24 @@ int main() {
             // Explicit forceOverwrite recovers cleanly and resumes auto-save
             CHECK(brokenMgr.Save(true));
             CHECK(!brokenMgr.IsAutoSavePaused());
+            CHECK(!brokenMgr.PollHotReload()); // No self-reload after an explicit retry.
+            brokenMgr.Mutable().clickPulse = !brokenMgr.Get().clickPulse;
+            CHECK(brokenMgr.Save());
+            CHECK(!brokenMgr.PollHotReload());
+            // A busy portable file must report failure without switching storage.
+            HANDLE lock = CreateFileW(portableResolved.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(lock != INVALID_HANDLE_VALUE);
+            const auto appData = tmpDir / L"fakeAppData";
+            wchar_t prior[MAX_PATH]{};
+            const DWORD priorSize = GetEnvironmentVariableW(L"APPDATA", prior, MAX_PATH);
+            CHECK(priorSize < MAX_PATH && SetEnvironmentVariableW(L"APPDATA", appData.c_str()));
+            const bool wrote = brokenMgr.Save();
+            CHECK(SetEnvironmentVariableW(L"APPDATA", priorSize ? prior : nullptr));
+            CloseHandle(lock);
+            CHECK(!wrote && brokenMgr.LastSaveFailed() && brokenMgr.Path() == portableResolved);
+            CHECK(!fs::exists(appData / L"FluidCursor" / L"config.json"));
+            CHECK(brokenMgr.Save() && !brokenMgr.LastSaveFailed());
         }
 
         // 2c. Review Bug 1b: Unknown top-level JSON fields survive Load -> Save -> Load round-trip,
@@ -266,6 +286,38 @@ int main() {
             CHECK(!fc::ConfigManager::ParseHotkeySpec("Ctrl+A+B", mods, vk));
             CHECK(!fc::ConfigManager::ParseHotkeySpec("Ctrl+", mods, vk));
             CHECK(!fc::ConfigManager::ParseHotkeySpec("", mods, vk));
+        }
+
+        // Even a one-step edit should be marked as edited. Profile restore must
+        // preserve engine, application exclusions and keyboard preferences.
+        {
+            fc::AppConfig base;
+            for (const auto preset : {fc::ThemePreset::Mist, fc::ThemePreset::Skydive, fc::ThemePreset::Pure,
+                                      fc::ThemePreset::Obsidian, fc::ThemePreset::Invert}) {
+                base.ApplyPreset(preset);
+                auto edit = base;
+                edit.arrowOpacity -= 0.01f;
+                CHECK(edit.DetectMatchingPreset() == fc::ThemePreset::Custom);
+                edit = base;
+                edit.trailWidth += 0.5f;
+                CHECK(edit.DetectMatchingPreset() == fc::ThemePreset::Custom);
+                edit = base;
+                edit.morphFullSpeed += 1;
+                CHECK(edit.DetectMatchingPreset() == fc::ThemePreset::Custom);
+                edit = base;
+                edit.customTrailHex.back() = edit.customTrailHex.back() == 'F' ? 'E' : 'F';
+                CHECK(edit.DetectMatchingPreset() == fc::ThemePreset::Custom);
+            }
+            base.customSkinPath = "user.cur";
+            base.customSkinOffsetX = 17;
+            base.SaveCurrentToProfile();
+            base.ApplyPreset(fc::ThemePreset::Pure);
+            CHECK(base.customSkinPath == "user.cur" && base.customSkinOffsetX == 17);
+            base.disabledProcesses = {"editor.exe"};
+            base.toggleHotkey = "Ctrl+F2";
+            base.hardwareCursorMode = true;
+            CHECK(base.ApplySavedProfile() && base.CurrentProfile() == base.savedProfile);
+            CHECK(base.disabledProcesses.size() == 1 && base.toggleHotkey == "Ctrl+F2" && base.hardwareCursorMode);
         }
 
         // 2g. Issue #87: Switching default Invert to Fixed Color with white/light colors must

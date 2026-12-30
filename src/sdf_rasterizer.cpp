@@ -1079,6 +1079,8 @@ inline void BlendOverPremulBGRA(uint8_t* dst, float sr, float sg, float sb, floa
 const ThemeColors& SdfRasterizer::ResolveThemeCached(const AppConfig& cfg) {
     if (!hasCachedTheme_ || !cachedThemeKey_.Matches(cfg)) {
         cachedThemeKey_.preset = cfg.preset;
+        cachedThemeKey_.basePreset = cfg.basePreset;
+        cachedThemeKey_.invertMode = cfg.invertMode;
         cachedThemeKey_.trailStyle = cfg.trailStyle;
         cachedThemeKey_.arrowOpacity = cfg.arrowOpacity;
         cachedThemeKey_.glowStrength = cfg.glowStrength;

@@ -483,11 +483,12 @@ bool SameHex(const std::string& a, const std::string& b) {
     if (!ParseHexRGB(a, ar, ag, ab) || !ParseHexRGB(b, br, bg, bb)) {
         return ToLower(Trim(a)) == ToLower(Trim(b));
     }
-    return std::abs(ar - br) < 0.015f && std::abs(ag - bg) < 0.015f && std::abs(ab - bb) < 0.015f;
+    return ar == br && ag == bg && ab == bb; // Each channel comes from an 8-bit integer.
 }
 
-bool NearF(float a, float b, float eps = 0.55f) {
-    return std::abs(a - b) <= eps;
+// Allow floating point round-off, but distinguish even a single slider step.
+bool NearF(float a, float b) {
+    return std::abs(a - b) <= 1e-4f;
 }
 
 // Single source of truth for all built-in preset visual & motion parameters.
@@ -639,6 +640,48 @@ AppConfig MakePresetTemplate(ThemePreset p) {
     return t;
 }
 
+// Both built-ins and personal profiles carry the same visual and motion settings.
+// A built-in look must not forget an imported skin or the user's hotspot.
+template <class Target, class Source>
+void CopyAppearance(Target& dst, const Source& src, bool includeSkin) {
+    dst.basePreset = src.basePreset;
+    dst.cursorStyle = src.cursorStyle;
+    dst.trailStyle = src.trailStyle;
+    dst.morphAnimation = src.morphAnimation;
+    dst.enableTrail = src.enableTrail;
+    dst.enableMorph = src.enableMorph;
+    dst.invertMode = src.invertMode;
+    dst.realInvertCursor = src.invertMode != InvertMode::Off;
+    dst.rainbowCursor = src.rainbowCursor && !dst.realInvertCursor;
+    dst.breathingEffect = src.breathingEffect;
+    dst.speedColors = src.speedColors;
+    dst.slashEffect = src.slashEffect;
+    dst.sparkParticles = src.sparkParticles;
+    dst.physicsMotionBlur = src.physicsMotionBlur;
+    dst.clickPulse = src.clickPulse;
+    dst.shakeToLocate = src.shakeToLocate;
+    dst.arrowSize = src.arrowSize;
+    dst.arrowOpacity = src.arrowOpacity;
+    dst.glowStrength = src.glowStrength;
+    dst.glowWidth = src.glowWidth;
+    dst.trailWidth = src.trailWidth;
+    dst.trailDurationMs = src.trailDurationMs;
+    dst.trailOpacity = src.trailOpacity;
+    dst.morphStartSpeed = src.morphStartSpeed;
+    dst.morphFullSpeed = src.morphFullSpeed;
+    dst.morphInMs = src.morphInMs;
+    dst.morphOutMs = src.morphOutMs;
+    dst.maxTrailNodes = src.maxTrailNodes;
+    dst.customColorHex = src.customColorHex;
+    dst.customAccentHex = src.customAccentHex;
+    dst.customGlowColor2Hex = src.customGlowColor2Hex;
+    dst.customTrailHex = src.customTrailHex;
+    if (!includeSkin) return;
+    dst.customSkinPath = src.customSkinPath;
+    dst.customSkinOffsetX = src.customSkinOffsetX;
+    dst.customSkinOffsetY = src.customSkinOffsetY;
+}
+
 bool MatchesPresetTemplate(const AppConfig& cfg, ThemePreset p) {
     const AppConfig ref = MakePresetTemplate(p);
     return cfg.cursorStyle == ref.cursorStyle &&
@@ -656,17 +699,17 @@ bool MatchesPresetTemplate(const AppConfig& cfg, ThemePreset p) {
            cfg.physicsMotionBlur == ref.physicsMotionBlur &&
            cfg.clickPulse == ref.clickPulse &&
            cfg.shakeToLocate == ref.shakeToLocate &&
-           NearF(cfg.arrowSize, ref.arrowSize, 0.4f) &&
-           NearF(cfg.arrowOpacity, ref.arrowOpacity, 0.015f) &&
-           NearF(cfg.glowStrength, ref.glowStrength, 0.02f) &&
-           NearF(cfg.glowWidth, ref.glowWidth, 0.04f) &&
-           NearF(cfg.trailWidth, ref.trailWidth, 0.55f) &&
-           NearF(cfg.trailDurationMs, ref.trailDurationMs, 3.0f) &&
-           NearF(cfg.trailOpacity, ref.trailOpacity, 0.015f) &&
-           NearF(cfg.morphStartSpeed, ref.morphStartSpeed, 6.0f) &&
-           NearF(cfg.morphFullSpeed, ref.morphFullSpeed, 10.0f) &&
-           NearF(cfg.morphInMs, ref.morphInMs, 3.0f) &&
-           NearF(cfg.morphOutMs, ref.morphOutMs, 3.0f) &&
+           NearF(cfg.arrowSize, ref.arrowSize) &&
+           NearF(cfg.arrowOpacity, ref.arrowOpacity) &&
+           NearF(cfg.glowStrength, ref.glowStrength) &&
+           NearF(cfg.glowWidth, ref.glowWidth) &&
+           NearF(cfg.trailWidth, ref.trailWidth) &&
+           NearF(cfg.trailDurationMs, ref.trailDurationMs) &&
+           NearF(cfg.trailOpacity, ref.trailOpacity) &&
+           NearF(cfg.morphStartSpeed, ref.morphStartSpeed) &&
+           NearF(cfg.morphFullSpeed, ref.morphFullSpeed) &&
+           NearF(cfg.morphInMs, ref.morphInMs) &&
+           NearF(cfg.morphOutMs, ref.morphOutMs) &&
            cfg.maxTrailNodes == ref.maxTrailNodes &&
            SameHex(cfg.customColorHex, ref.customColorHex) &&
            SameHex(cfg.customAccentHex, ref.customAccentHex) &&
@@ -999,40 +1042,8 @@ void AppConfig::ApplyPreset(ThemePreset p) {
         preset = ThemePreset::Custom;
         return;
     }
-    const AppConfig ref = MakePresetTemplate(p);
-    preset              = p;
-    basePreset          = p;
-    cursorStyle         = ref.cursorStyle;
-    trailStyle          = ref.trailStyle;
-    morphAnimation      = ref.morphAnimation;
-    enableTrail         = ref.enableTrail;
-    enableMorph         = ref.enableMorph;
-    realInvertCursor    = ref.realInvertCursor;
-    invertMode          = ref.invertMode;
-    rainbowCursor       = ref.rainbowCursor;
-    breathingEffect     = ref.breathingEffect;
-    speedColors         = ref.speedColors;
-    slashEffect         = ref.slashEffect;
-    sparkParticles      = ref.sparkParticles;
-    physicsMotionBlur   = ref.physicsMotionBlur;
-    clickPulse          = ref.clickPulse;
-    shakeToLocate       = ref.shakeToLocate;
-    arrowSize           = ref.arrowSize;
-    arrowOpacity        = ref.arrowOpacity;
-    trailWidth          = ref.trailWidth;
-    trailDurationMs     = ref.trailDurationMs;
-    trailOpacity        = ref.trailOpacity;
-    glowStrength        = ref.glowStrength;
-    glowWidth           = ref.glowWidth;
-    morphStartSpeed     = ref.morphStartSpeed;
-    morphFullSpeed      = ref.morphFullSpeed;
-    morphInMs           = ref.morphInMs;
-    morphOutMs          = ref.morphOutMs;
-    maxTrailNodes       = ref.maxTrailNodes;
-    customColorHex      = ref.customColorHex;
-    customAccentHex     = ref.customAccentHex;
-    customGlowColor2Hex = ref.customGlowColor2Hex;
-    customTrailHex      = ref.customTrailHex;
+    preset = p;
+    CopyAppearance(*this, MakePresetTemplate(p), false);
 }
 
 ThemePreset AppConfig::DetectMatchingPreset() const {
@@ -1069,84 +1080,20 @@ std::wstring AppConfig::FormatActivePresetLabel() const {
     return fc::i18n::Tr(L"Custom");
 }
 
+SavedProfile AppConfig::CurrentProfile() const {
+    SavedProfile profile{};
+    profile.valid = true;
+    CopyAppearance(profile, *this, true);
+    return profile;
+}
+
 void AppConfig::SaveCurrentToProfile() {
-    SavedProfile sp{};
-    sp.valid               = true;
-    sp.basePreset          = basePreset;
-    sp.cursorStyle         = cursorStyle;
-    sp.trailStyle          = trailStyle;
-    sp.morphAnimation      = morphAnimation;
-    sp.enableTrail         = enableTrail;
-    sp.enableMorph         = enableMorph;
-    sp.invertMode          = invertMode;
-    sp.realInvertCursor    = (invertMode != InvertMode::Off);
-    sp.rainbowCursor       = rainbowCursor && !sp.realInvertCursor;
-    sp.breathingEffect     = breathingEffect;
-    sp.speedColors         = speedColors;
-    sp.slashEffect         = slashEffect;
-    sp.sparkParticles      = sparkParticles;
-    sp.physicsMotionBlur   = physicsMotionBlur;
-    sp.clickPulse          = clickPulse;
-    sp.shakeToLocate       = shakeToLocate;
-    sp.arrowSize           = arrowSize;
-    sp.arrowOpacity        = arrowOpacity;
-    sp.glowStrength        = glowStrength;
-    sp.glowWidth           = glowWidth;
-    sp.trailWidth          = trailWidth;
-    sp.trailDurationMs     = trailDurationMs;
-    sp.trailOpacity        = trailOpacity;
-    sp.morphStartSpeed     = morphStartSpeed;
-    sp.morphFullSpeed      = morphFullSpeed;
-    sp.morphInMs           = morphInMs;
-    sp.morphOutMs          = morphOutMs;
-    sp.maxTrailNodes       = maxTrailNodes;
-    sp.customColorHex      = customColorHex;
-    sp.customAccentHex     = customAccentHex;
-    sp.customGlowColor2Hex = customGlowColor2Hex;
-    sp.customTrailHex      = customTrailHex;
-    sp.customSkinPath      = customSkinPath;
-    sp.customSkinOffsetX   = customSkinOffsetX;
-    sp.customSkinOffsetY   = customSkinOffsetY;
-    savedProfile = std::move(sp);
+    savedProfile = CurrentProfile();
 }
 
 bool AppConfig::ApplySavedProfile() {
     if (!savedProfile.valid) return false;
-    basePreset          = savedProfile.basePreset;
-    cursorStyle         = savedProfile.cursorStyle;
-    trailStyle          = savedProfile.trailStyle;
-    morphAnimation      = savedProfile.morphAnimation;
-    enableTrail         = savedProfile.enableTrail;
-    enableMorph         = savedProfile.enableMorph;
-    invertMode          = savedProfile.invertMode;
-    realInvertCursor    = (invertMode != InvertMode::Off);
-    rainbowCursor       = savedProfile.rainbowCursor && !realInvertCursor;
-    breathingEffect     = savedProfile.breathingEffect;
-    speedColors         = savedProfile.speedColors;
-    slashEffect         = savedProfile.slashEffect;
-    sparkParticles      = savedProfile.sparkParticles;
-    physicsMotionBlur   = savedProfile.physicsMotionBlur;
-    clickPulse          = savedProfile.clickPulse;
-    shakeToLocate       = savedProfile.shakeToLocate;
-    arrowSize           = savedProfile.arrowSize;
-    arrowOpacity        = savedProfile.arrowOpacity;
-    glowStrength        = savedProfile.glowStrength;
-    glowWidth           = savedProfile.glowWidth;
-    trailWidth          = savedProfile.trailWidth;
-    trailDurationMs     = savedProfile.trailDurationMs;
-    trailOpacity        = savedProfile.trailOpacity;
-    morphStartSpeed     = savedProfile.morphStartSpeed;
-    morphFullSpeed      = savedProfile.morphFullSpeed;
-    morphInMs           = savedProfile.morphInMs;
-    morphOutMs          = savedProfile.morphOutMs;
-    maxTrailNodes       = savedProfile.maxTrailNodes;
-    customColorHex      = savedProfile.customColorHex;
-    customAccentHex     = savedProfile.customAccentHex;
-    customGlowColor2Hex = savedProfile.customGlowColor2Hex;
-    customTrailHex      = savedProfile.customTrailHex;
-    customSkinPath      = savedProfile.customSkinPath;
-    customSkinOffsetX   = savedProfile.customSkinOffsetX;
-    customSkinOffsetY   = savedProfile.customSkinOffsetY;
+    CopyAppearance(*this, savedProfile, true);
     SyncPresetFromValues();
     return true;
 }
@@ -1209,9 +1156,7 @@ bool ConfigManager::EnsureFileExistsForOpen() {
         return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
     }
     if (GetLastError() == ERROR_FILE_NOT_FOUND) {
-        const bool ok = Save(true);
-        if (ok) TouchWriteTime();
-        return ok;
+        return Save(true);
     }
     return false;
 }
@@ -1221,7 +1166,7 @@ bool ConfigManager::Load() {
     if (!ifs.is_open()) {
         if (GetFileAttributesW(path_.c_str()) == INVALID_FILE_ATTRIBUTES &&
             GetLastError() == ERROR_FILE_NOT_FOUND) {
-            if (Save(true)) TouchWriteTime();
+            Save(true);
         }
         return false;
     }
@@ -1433,6 +1378,8 @@ bool ConfigManager::Load() {
     cand.hideSystemArrow = true;
     cand.directionalRecovery = true;
     ClampConfig(cand);
+    // Older partial configs use the explicit preset as their identity.
+    // The UI separately detects edits without replacing that legacy value.
     if (!hasPreset) {
         cand.SyncPresetFromValues();
     }
@@ -1595,7 +1542,7 @@ std::string ConfigManager::ColorRefToHex(COLORREF color) {
     return std::string(buf);
 }
 
-bool ConfigManager::Save(bool forceOverwrite) const {
+bool ConfigManager::Save(bool forceOverwrite) {
     if (autoSavePaused_ && !forceOverwrite) {
         lastSaveFailed_ = true;
         return false;
@@ -1722,23 +1669,15 @@ bool ConfigManager::Save(bool forceOverwrite) const {
         return true;
     };
 
-    if (writeAtomic(path_)) {
-        autoSavePaused_ = false;
-        lastSaveFailed_ = false;
-        return true;
-    }
-    const std::wstring appDataDir = GetAppDataDirectory();
-    if (!appDataDir.empty()) {
-        const std::wstring fallbackPath = appDataDir + L"\\config.json";
-        if (fallbackPath != path_ && writeAtomic(fallbackPath)) {
-            path_ = fallbackPath;
-            autoSavePaused_ = false;
-            lastSaveFailed_ = false;
-            return true;
-        }
-    }
-    lastSaveFailed_ = true;
-    return false;
+    // ResolveConfigPath chooses portable vs installed storage once. A transient
+    // write failure must not replace a different installation's config in AppData.
+    lastSaveFailed_ = !writeAtomic(path_);
+    if (lastSaveFailed_) return false;
+    autoSavePaused_ = false;
+    hotReloadFailCount_ = 0;
+    hasFailedWriteTime_ = false;
+    TouchWriteTime(); // Includes tray writes and explicit retries, not just panel edits.
+    return true;
 }
 
 bool ConfigManager::PollHotReload() {
@@ -1772,65 +1711,51 @@ bool ConfigManager::PollHotReload() {
 bool ConfigManager::SetPreset(ThemePreset preset) {
     config_.ApplyPreset(preset);
     ClampConfig(config_);
-    const bool ok = Save();
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 bool ConfigManager::SetCursorStyle(CursorStyle style) {
     config_.cursorStyle = style;
     config_.SyncPresetFromValues();
-    const bool ok = Save();
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 bool ConfigManager::SetTrailStyle(TrailStyle style) {
     if (!config_.enableTrail) return true; // Subordinate trail choice is ignored while trail is disabled
     config_.trailStyle = style;
     config_.SyncPresetFromValues();
-    const bool ok = Save();
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 bool ConfigManager::SetMorphAnimation(MorphAnimStyle style) {
     if (!config_.enableMorph) return true; // Subordinate morph choice is ignored while morph is disabled
     config_.morphAnimation = style;
     config_.SyncPresetFromValues();
-    const bool ok = Save();
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 bool ConfigManager::SetAutoHideDelaySec(float sec) {
     config_.autoHideDelaySec = std::clamp(sec, 0.0f, kParamRanges[static_cast<int>(ParamId::AutoHideDelaySec)].maxVal);
-    const bool ok = Save();
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 bool ConfigManager::UpdateConfig(const AppConfig& cfg, bool saveToDisk, bool forceOverwrite) {
     config_ = cfg;
     ClampConfig(config_);
-    if (saveToDisk) {
-        const bool ok = Save(forceOverwrite);
-        if (ok) TouchWriteTime();
-        return ok;
-    }
-    return true;
+    return !saveToDisk || Save(forceOverwrite);
+}
+
+void AppConfig::RestoreDefaults() {
+    AppConfig defaults;
+    defaults.language = std::move(language);
+    defaults.savedProfile = std::move(savedProfile);
+    *this = std::move(defaults);
 }
 
 bool ConfigManager::ResetToDefaults() {
-    auto lang = config_.language;
-    auto saved = config_.savedProfile;
-    config_ = AppConfig{};
-    config_.language = std::move(lang);
-    config_.savedProfile = std::move(saved);
+    config_.RestoreDefaults();
     ClampConfig(config_);
-    const bool ok = Save(true);
-    if (ok) TouchWriteTime();
-    return ok;
+    return Save();
 }
 
 } // namespace fc

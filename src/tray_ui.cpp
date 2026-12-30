@@ -375,7 +375,7 @@ void TrayUI::ShowContextMenu(
                 CMD_TOGGLE_HARDWARE_CURSOR, fc::i18n::Tr(L"Hardware pointer (trail only)"));
     AppendMenuW(menu, MF_STRING | (cfg.autoHardwareCursorInRemote ? MF_CHECKED : 0),
                 CMD_TOGGLE_AUTO_REMOTE_HW, fc::i18n::Tr(L"Auto hardware cursor (Parsec/RDP)"));
-    AppendMenuW(menu, MF_STRING | (cfg.physicsMotionBlur ? MF_CHECKED : 0),
+    AppendMenuW(menu, MF_STRING | (cfg.enableTrail || cfg.enableMorph ? 0 : MF_GRAYED) | (cfg.physicsMotionBlur ? MF_CHECKED : 0),
                 CMD_TOGGLE_PHYSICS_BLUR, fc::i18n::Tr(L"Physical motion blur (per frame movement)"));
     AppendMenuW(menu, MF_STRING | (cfg.shakeToLocate ? MF_CHECKED : 0),
                 CMD_TOGGLE_SHAKE_LOCATE, fc::i18n::Tr(L"Shake to locate"));

@@ -28,14 +28,14 @@ enum class HwPointerStatus : int {
     SoftwareBlockedInvertBW = 4,
     SoftwareBlockedRainbow = 5,
     SoftwareBlockedNative = 6,
-    SoftwareBlockedCustomSkin = 7
+    SoftwareBlockedCustomSkin = 7,
+    SoftwareFallback = 8
 };
 
 struct SettingsCallbacks {
     std::function<bool(const AppConfig& cfg, bool saveToDisk)> onConfigChanged;
     std::function<bool(bool forceOverwrite)> onRetrySave;
     std::function<void(bool enabled)> onEnabledChanged;
-    std::function<void()> onResetDefaults;
     std::function<void()> onOpenConfigFile;
     std::function<void()> onRestoreCursors;
     std::function<void(bool enabled)> onAutoStartChanged;
@@ -90,6 +90,7 @@ public:
         HitKind kind = HitKind::None;
         int id = 0;
         RECT rect{};
+        bool scrolls = false;
     };
     struct LanguageOption {
         std::string id;
@@ -118,8 +119,14 @@ private:
     void ReleasePreviewResources();
     RECT LivePreviewStageRect() const;
     friend struct SettingsLayoutTest;
-    void HandleClick(const HitItem& item);
-    bool UpdateSliderFromX(int sliderId, int mouseX, bool saveToDisk);
+    bool IsItemEnabled(const HitItem& item) const;
+    void HandleClick(HitItem item);
+    void ShowPresetMenu(const RECT& anchor);
+    void ShowExclusionsMenu(const RECT& anchor);
+    void UndoChange();
+    void FinishSliderDrag(bool cancel);
+    void AdoptConfig(const AppConfig& cfg);
+    bool UpdateSliderFromX(int sliderId, int mouseX);
     void NudgeSlider(int sliderId, int stepDelta);
     void BeginSliderInlineEdit(int sliderId, const RECT& badgeRect);
     void CommitSliderInlineEdit(bool applyValue);
@@ -155,8 +162,14 @@ private:
 
     bool darkMode_ = true;
     bool minimized_ = false;
-    int activeTab_ = 0; // 0 = 外观预设, 1 = 手感微调, 2 = 引擎与系统
-    bool advancedMotionOpen_ = false; // Collapsible advanced tuning section on Tab 1
+    int activeTab_ = 0;
+    struct Section {
+        int top, height;
+        const wchar_t* title;
+        const wchar_t* hint;
+    };
+    std::vector<Section> sections_;
+    int scrollTopPx_ = 0;
     int clientHDip_ = 640;
     int contentScrollY_ = 0;
     int contentMaxScrollY_ = 0;
@@ -164,6 +177,8 @@ private:
     int activeSliderId_ = -1;
     bool sliderDirtyPending_ = false;
     int wheelAccum_ = 0;
+    int wheelSliderId_ = -1;
+    int scrollRemainder_ = 0;
     int pressedIndex_ = -1;
     HitKind focusKind_ = HitKind::None;
     int focusId_ = -1;
@@ -177,6 +192,7 @@ private:
     int languagePopupScroll_ = 0;
     int capturingHotkeyId_ = -1; // -1 = none, 0 = toggleHotkey, 1 = settingsHotkey
     bool hotkeyConflict_[2]{ false, false };
+    bool profileMatches_ = false;
     bool configSaveFailed_ = false;
     bool configAutoSavePaused_ = false;
     HwPointerStatus hwStatus_ = HwPointerStatus::SoftwareNormal;
@@ -200,8 +216,8 @@ private:
 
     SettingsCallbacks callbacks_{};
     AppConfig currentCfg_{};
-    AppConfig undoCfg_{};
-    bool hasUndoCfg_ = false;
+    AppConfig committedCfg_{};
+    std::vector<AppConfig> history_;
     bool currentEnabled_ = true;
     bool currentAutoStart_ = false;
     bool currentUIAccess_ = false;

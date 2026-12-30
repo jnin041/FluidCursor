@@ -52,11 +52,14 @@ namespace {
 using namespace fc;
 
 constexpr UINT WM_APP_UPDATE_TRAY      = WM_APP + 20;
+constexpr UINT WM_APP_HW_STATUS        = WM_APP + 25;
+constexpr UINT WM_APP_SAVE_STATUS      = WM_APP + 26;
 constexpr UINT WM_APP_OPEN_SETTINGS    = WM_APP + 23;
 constexpr UINT WM_APP_UPDATE_STATE     = WM_APP + 24;
 
 struct HardwareCursorVisualKey {
     ThemePreset preset = ThemePreset::Mist;
+    ThemePreset basePreset = ThemePreset::Mist;
     CursorStyle cursorStyle = CursorStyle::Skydive;
     TrailStyle trailStyle = TrailStyle::Comet;
     int arrowSizeTenths = 220;
@@ -70,7 +73,7 @@ struct HardwareCursorVisualKey {
     std::string customTrailHex;
 
     bool operator==(const HardwareCursorVisualKey& o) const {
-        return preset == o.preset &&
+        return preset == o.preset && basePreset == o.basePreset &&
                cursorStyle == o.cursorStyle &&
                trailStyle == o.trailStyle &&
                arrowSizeTenths == o.arrowSizeTenths &&
@@ -89,6 +92,7 @@ struct HardwareCursorVisualKey {
 HardwareCursorVisualKey MakeHardwareCursorKey(const AppConfig& cfg, float effectiveScale) {
     HardwareCursorVisualKey k{};
     k.preset = cfg.preset;
+    k.basePreset = cfg.basePreset;
     k.cursorStyle = cfg.cursorStyle;
     k.trailStyle = cfg.trailStyle;
     k.arrowSizeTenths = static_cast<int>(std::lround(cfg.arrowSize * 10.0f));
@@ -1430,18 +1434,6 @@ private:
             configDirty_.store(true, std::memory_order_release);
             SetEvent(wakeEvent_);
         };
-        cb.onResetDefaults = [this]() {
-            AppConfig fresh;
-            {
-                std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->ResetToDefaults();
-                fresh = configMgr_->Get();
-            }
-            ApplyLiveWindowPolicies(fresh, true);
-            configDirty_.store(true, std::memory_order_release);
-            SetEvent(wakeEvent_);
-            SyncSettingsWindow();
-        };
         cb.onOpenConfigFile = [this]() {
             HandleCommand(CMD_OPEN_CONFIG);
         };
@@ -1721,6 +1713,7 @@ private:
         case CMD_TOGGLE_PHYSICS_BLUR:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
+                if (!configMgr_->Get().enableTrail && !configMgr_->Get().enableMorph) break;
                 configMgr_->Mutable().physicsMotionBlur = !configMgr_->Get().physicsMotionBlur;
                 configMgr_->Mutable().SyncPresetFromValues();
                 configMgr_->Save();
@@ -1844,10 +1837,9 @@ private:
         case CMD_OPEN_CONFIG:
             {
                 std::lock_guard<std::mutex> lk(configMutex_);
-                configMgr_->EnsureFileExistsForOpen();
-                cfgPathCopy = configMgr_->Path();
+                openConfigFile = configMgr_->EnsureFileExistsForOpen();
+                if (openConfigFile) cfgPathCopy = configMgr_->Path();
             }
-            openConfigFile = true;
             break;
         case CMD_TOGGLE_AUTOSTART:
             TrayUI::SetAutoStartEnabled(!TrayUI::IsAutoStartEnabled());
@@ -1867,7 +1859,12 @@ private:
         }
         SyncSettingsWindow();
         if (openConfigFile && !cfgPathCopy.empty()) {
-            ShellExecuteW(nullptr, L"open", cfgPathCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            const auto result = ShellExecuteW(nullptr, L"open", cfgPathCopy.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            openConfigFile = reinterpret_cast<INT_PTR>(result) > 32;
+        }
+        if (cmd == CMD_OPEN_CONFIG && !openConfigFile) {
+            MessageBoxW(settingsUI_.Handle(), fc::i18n::Tr(L"Could not open config.json"),
+                        L"FluidCursor", MB_OK | MB_ICONWARNING);
         }
     }
 
@@ -1922,6 +1919,21 @@ private:
         case WM_COMMAND:
             HandleCommand(LOWORD(wParam));
             return 0;
+
+        case WM_APP_HW_STATUS:
+            settingsUI_.SetHardwareStatus(static_cast<HwPointerStatus>(hwStatus_.load(std::memory_order_acquire)));
+            return 0;
+
+        case WM_APP_SAVE_STATUS: {
+            bool failed, paused;
+            {
+                std::lock_guard<std::mutex> lk(configMutex_);
+                failed = configMgr_->LastSaveFailed();
+                paused = configMgr_->IsAutoSavePaused();
+            }
+            settingsUI_.SetConfigSaveState(failed, paused);
+            return 0;
+        }
 
         case WM_APP_UPDATE_TRAY: {
             AppConfig cfgCopy;
@@ -2225,9 +2237,12 @@ private:
             if (cfgWasDirty || cfgSignaled || cfgRetryDue || fallbackPollDue) {
                 lastHotReloadCheckMs = tickMs;
                 bool reloaded = false;
+                bool pauseChanged = false;
                 {
                     std::lock_guard<std::mutex> lk(configMutex_);
+                    const bool wasPaused = configMgr_->IsAutoSavePaused();
                     reloaded = configMgr_->PollHotReload();
+                    pauseChanged = wasPaused != configMgr_->IsAutoSavePaused();
                     if (cfgWasDirty || reloaded) {
                         activeCfg = configMgr_->Get();
                         needFinalStaticFrame = true;
@@ -2236,7 +2251,8 @@ private:
                 if (reloaded) {
                     cfgRetryAtMs = 0;
                     PostMessageW(hostHwnd_, WM_APP_UPDATE_TRAY, 0, 0);
-                } else if (cfgSignaled) {
+                } else if (pauseChanged || cfgSignaled) {
+                    if (pauseChanged) PostMessageW(hostHwnd_, WM_APP_SAVE_STATUS, 0, 0);
                     cfgRetryAtMs = tickMs + 200;
                 } else if (cfgRetryDue) {
                     cfgRetryAtMs = 0;
@@ -2269,29 +2285,6 @@ private:
                 !activeCfg.rainbowCursor &&
                 (activeCfg.cursorStyle != CursorStyle::Native) &&
                 (activeCfg.cursorStyle != CursorStyle::CustomSkin);
-            {
-                HwPointerStatus nextHwStatus = HwPointerStatus::SoftwareNormal;
-                if (activeCfg.hardwareCursorMode || wantAutoRemote) {
-                    if (activeCfg.cursorStyle == CursorStyle::Native) {
-                        nextHwStatus = HwPointerStatus::SoftwareBlockedNative;
-                    } else if (activeCfg.cursorStyle == CursorStyle::CustomSkin) {
-                        nextHwStatus = HwPointerStatus::SoftwareBlockedCustomSkin;
-                    } else if (activeCfg.invertMode == InvertMode::Color) {
-                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertColor;
-                    } else if (activeCfg.invertMode == InvertMode::BW) {
-                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertBW;
-                    } else if (activeCfg.rainbowCursor) {
-                        nextHwStatus = HwPointerStatus::SoftwareBlockedRainbow;
-                    } else {
-                        nextHwStatus = inRemoteSession ? HwPointerStatus::HardwareRemote : HwPointerStatus::HardwareLocal;
-                    }
-                }
-                const int prevHw = hwStatus_.exchange(static_cast<int>(nextHwStatus), std::memory_order_acq_rel);
-                if (prevHw != static_cast<int>(nextHwStatus) && hostHwnd_) {
-                    PostMessageW(hostHwnd_, WM_APP_UPDATE_TRAY, 0, 0);
-                }
-            }
-
             // Always honor the user's explicit excludeFromCapture setting ("Hide cursor in screenshots").
             // excludeFromCapture defaults to false so remote virtual displays (Apollo SudoVDA / Parsec /
             // GameViewer) remain visible out of the box, without silently overriding explicit user opt-in
@@ -2393,6 +2386,31 @@ private:
                 } else {
                     // Avoid re-baking all 16 hardware cursors every frame under GDI pressure.
                     hwFallbackRetryAtMs = tickMs + 1000;
+                }
+            }
+            // Report the cursor actually installed, including fallback when creation failed.
+            {
+                HwPointerStatus nextHwStatus = HwPointerStatus::SoftwareNormal;
+                if (activeCfg.hardwareCursorMode || wantAutoRemote) {
+                    if (activeCfg.cursorStyle == CursorStyle::Native) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedNative;
+                    } else if (activeCfg.cursorStyle == CursorStyle::CustomSkin) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedCustomSkin;
+                    } else if (activeCfg.invertMode == InvertMode::Color) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertColor;
+                    } else if (activeCfg.invertMode == InvertMode::BW) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedInvertBW;
+                    } else if (activeCfg.rainbowCursor) {
+                        nextHwStatus = HwPointerStatus::SoftwareBlockedRainbow;
+                    } else if (!guard.hardwareCursorActive) {
+                        nextHwStatus = HwPointerStatus::SoftwareFallback;
+                    } else {
+                        nextHwStatus = inRemoteSession ? HwPointerStatus::HardwareRemote : HwPointerStatus::HardwareLocal;
+                    }
+                }
+                const int prevHw = hwStatus_.exchange(static_cast<int>(nextHwStatus), std::memory_order_acq_rel);
+                if (prevHw != static_cast<int>(nextHwStatus) && hostHwnd_) {
+                    PostMessageW(hostHwnd_, WM_APP_HW_STATUS, 0, 0);
                 }
             }
 

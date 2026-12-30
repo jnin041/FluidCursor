@@ -10,6 +10,7 @@ int main() {
     for (int hz : {60, 144, 240}) {
         for (float dpi : {1.0f, 1.5f, 2.0f}) {
             fc::AppConfig cfg;
+            cfg.sparkParticles = true;
             fc::MotionEngine engine;
             float x = -1200.0f;
             double t = 0.0;

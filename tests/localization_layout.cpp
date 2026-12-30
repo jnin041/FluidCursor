@@ -78,9 +78,194 @@ struct SettingsLayoutTest {
         ReleaseDC(nullptr, screen);
     }
 
+    // Exercise actual event handlers without installing cursors, global hotkeys or a tray icon.
+    static bool CheckInteractions() {
+        using Kind = SettingsUI::HitKind;
+        using Item = SettingsUI::HitItem;
+        SettingsUI panel;
+        int previews = 0, saves = 0;
+        AppConfig applied;
+        panel.callbacks_.onConfigChanged = [&](const AppConfig& cfg, bool save) {
+            if (save) ++saves;
+            else ++previews;
+            applied = cfg;
+            return true;
+        };
+        auto find = [&](Kind kind, int ordinal = 0) {
+            for (auto& it : panel.hitItems_) {
+                if (it.kind == kind && ordinal-- == 0) return it;
+            }
+            return Item{};
+        };
+        auto page = [&](int index) {
+            panel.WndProc(nullptr, WM_KEYDOWN, '1' + index, 0);
+        };
+        auto drag = [&](const Item& slider, int x) {
+            panel.activeSliderId_ = slider.id;
+            panel.UpdateSliderFromX(slider.id, x);
+        };
+        auto release = [&](int x) {
+            panel.WndProc(nullptr, WM_LBUTTONUP, 0, MAKELPARAM(x, 0));
+        };
+        auto test = [](bool ok, int line) {
+            if (!ok) std::fprintf(stderr, "Settings interaction failed at line %d\\n", line);
+            return ok;
+        };
+#define CHECK_UI(expr) do { if (!test((expr), __LINE__)) return false; } while (0)
+        panel.RebuildLayout();
+        const auto size = find(Kind::Slider);
+        CHECK_UI(size.kind == Kind::Slider);
+        const auto before = panel.currentCfg_;
+        panel.WndProc(nullptr, WM_LBUTTONDOWN, 0, MAKELPARAM(size.rect.left + 8, size.rect.top + 5));
+        CHECK_UI(panel.activeSliderId_ == -1 && panel.currentCfg_ == before);
+        for (int x = 360; x <= 630; ++x) drag(size, x);
+        CHECK_UI(saves == 0 && previews == 45 && applied.arrowSize == 56);
+        release(630);
+        panel.WndProc(nullptr, WM_CAPTURECHANGED, 0, 0);
+        CHECK_UI(saves == 1 && panel.history_.size() == 1);
+        drag(size, 630);
+        release(630);
+        CHECK_UI(saves == 1 && previews == 45);
+        drag(size, 360);
+        panel.WndProc(nullptr, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_UI(saves == 1 && applied.arrowSize == 56 && applied == panel.currentCfg_);
+        drag(size, 360);
+        panel.WndProc(nullptr, WM_CAPTURECHANGED, 0, 0);
+        release(360);
+        CHECK_UI(saves == 2 && applied.arrowSize == 12);
+        panel.UndoChange();
+        CHECK_UI(applied.arrowSize == 56);
+        panel.UndoChange();
+        CHECK_UI(applied == before && panel.history_.empty());
+
+        // A real EDIT child tests numeric commit/cancel without showing the panel.
+        panel.hInstance_ = GetModuleHandleW(nullptr);
+        panel.hwnd_ = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 740, 640,
+                                      nullptr, nullptr, panel.hInstance_, nullptr);
+        CHECK_UI(panel.hwnd_);
+        const RECT badge{640, size.rect.top, 706, size.rect.bottom};
+        for (const auto* invalid : {L"25px", L"NaN", L"2.5.6", L""}) {
+            panel.BeginSliderInlineEdit(size.id, badge);
+            CHECK_UI(panel.inlineEditHwnd_);
+            SetWindowTextW(panel.inlineEditHwnd_, invalid);
+            panel.CommitSliderInlineEdit(true);
+            CHECK_UI(panel.currentCfg_ == before);
+        }
+        panel.BeginSliderInlineEdit(size.id, badge);
+        SetWindowTextW(panel.inlineEditHwnd_, L"41");
+        SendMessageW(panel.inlineEditHwnd_, WM_KEYDOWN, VK_ESCAPE, 0);
+        CHECK_UI(panel.currentCfg_ == before && !panel.inlineEditHwnd_);
+        panel.BeginSliderInlineEdit(size.id, badge);
+        SetWindowTextW(panel.inlineEditHwnd_, L"  41 ");
+        SendMessageW(panel.inlineEditHwnd_, WM_KEYDOWN, VK_RETURN, 0);
+        CHECK_UI(applied.arrowSize == 41 && !panel.inlineEditHwnd_);
+        panel.UndoChange();
+        panel.Close();
+
+        CHECK_UI(find(Kind::ColorSwatch).id != 0);
+        panel.HandleClick(find(Kind::ColorModeSeg));
+        CHECK_UI(find(Kind::ColorSwatch).id == 0 && applied.invertMode == InvertMode::Off);
+        const int afterColor = saves;
+        panel.HandleClick(find(Kind::ColorModeSeg));
+        CHECK_UI(saves == afterColor);
+        auto external = applied;
+        external.sparkParticles = true;
+        external.SyncPresetFromValues();
+        panel.AdoptConfig(external);
+        CHECK_UI(panel.history_.empty());
+        page(1);
+        const auto toggle = find(Kind::ToggleSwitch);
+        panel.HandleClick(toggle);
+        CHECK_UI(!applied.enableTrail && applied.sparkParticles);
+        const auto off = applied;
+        for (const auto& it : panel.hitItems_) {
+            if (it.kind == Kind::Slider || it.kind == Kind::TrailTile || it.kind == Kind::ColorSwatch ||
+                (it.kind == Kind::ToggleSwitch && it.id != toggle.id)) {
+                CHECK_UI(!panel.IsItemEnabled(it));
+                CHECK_UI(panel.HitTestAt(it.rect.left + 5, it.rect.top + 5) == -1);
+                panel.HandleClick(it);
+            }
+        }
+        CHECK_UI(panel.currentCfg_ == off);
+        panel.HandleClick(toggle);
+        CHECK_UI(applied.enableTrail && applied.sparkParticles);
+        page(2);
+        const auto speed = find(Kind::Slider);
+        const float originalFull = applied.morphFullSpeed;
+        drag(speed, 630);
+        CHECK_UI(applied.morphFullSpeed >= applied.morphStartSpeed + 120);
+        drag(speed, 400);
+        release(400);
+        CHECK_UI(applied.morphFullSpeed == originalFull);
+        drag(find(Kind::Slider, 1), 630);
+        release(630);
+        CHECK_UI(applied.morphFullSpeed == 4000);
+        drag(find(Kind::Slider, 4), 630);
+        release(630);
+        CHECK_UI(applied.autoHideDelaySec == 300);
+        drag(speed, 500);
+        external = before;
+        external.disabledProcesses = {"Editor.exe"};
+        panel.AdoptConfig(external);
+        release(500);
+        panel.UndoChange();
+        CHECK_UI(panel.activeSliderId_ == -1 && panel.currentCfg_ == external);
+
+        // Small work areas: all fixed actions are visible. Tab skips disabled
+        // controls and brings the focused row into view below the preview.
+        panel.clientHDip_ = 420;
+        panel.configAutoSavePaused_ = true;
+        panel.currentCfg_.enableHotkeys = false;
+        panel.currentCfg_.capsLockIndicator = true;
+        for (UINT dpi : {96u, 120u, 144u, 192u}) {
+            panel.dpi_ = dpi;
+            for (int tab = 0; tab < 5; ++tab) {
+                page(tab);
+                panel.RebuildLayout();
+                CHECK_UI(panel.activeTab_ == tab && panel.contentMaxScrollY_ > 0);
+                for (size_t i = 0; i < panel.hitItems_.size(); ++i) {
+                    const auto& a = panel.hitItems_[i];
+                    if (a.scrolls) continue;
+                    CHECK_UI(Inside(a.rect, panel.S(740), panel.S(420)));
+                    for (size_t j = 0; j < i; ++j) {
+                        const auto& b = panel.hitItems_[j];
+                        RECT overlap{};
+                        CHECK_UI(b.scrolls || !IntersectRect(&overlap, &a.rect, &b.rect));
+                    }
+                }
+                const auto steps = panel.hitItems_.size();
+                bool scrolled = false;
+                for (size_t n = 0; n < steps; ++n) {
+                    panel.MoveKeyboardFocus(1);
+                    const auto it = std::find_if(panel.hitItems_.begin(), panel.hitItems_.end(), [&](const Item& hit) {
+                        return hit.kind == panel.focusKind_ && hit.id == panel.focusId_;
+                    });
+                    CHECK_UI(it != panel.hitItems_.end() && panel.IsItemEnabled(*it));
+                    CHECK_UI(!it->scrolls || (it->rect.top >= panel.scrollTopPx_ && it->rect.bottom <= panel.S(420)));
+                    scrolled |= panel.contentScrollY_ > 0;
+                }
+                CHECK_UI(scrolled);
+            }
+        }
+        // The same custom colors can use different shadow rules after the
+        // base preset or inversion mode changes (#87).
+        SdfRasterizer raster;
+        AppConfig cfg;
+        cfg.customColorHex = "#FAFAFA";
+        cfg.SyncPresetFromValues();
+        const float invertedShadow = raster.ResolveThemeCached(cfg).arrowShadow.a;
+        cfg.invertMode = InvertMode::Off;
+        cfg.realInvertCursor = false;
+        CHECK_UI(raster.ResolveThemeCached(cfg).arrowShadow.a != invertedShadow);
+        cfg.basePreset = ThemePreset::Obsidian;
+        CHECK_UI(raster.ResolveThemeCached(cfg).arrowShadow.a == cfg.ResolveTheme().arrowShadow.a);
+#undef CHECK_UI
+        return true;
+    }
+
     static int Run(bool embeddedOnly, bool negativeControl) {
         i18n::Init(embeddedOnly ? std::filesystem::path{} : std::filesystem::path(L"locales"));
-        if (i18n::languages.size() < 8) return 1;
+        if (i18n::languages.size() < 8 || !CheckInteractions()) return 1;
         HDC screen = GetDC(nullptr);
         HDC dc = CreateCompatibleDC(screen);
         HBITMAP bitmap = CreateCompatibleBitmap(screen, 1600, 1400);
@@ -112,7 +297,7 @@ struct SettingsLayoutTest {
                     ui.currentCfg_.enableMorph = (state != 5);
                     ui.configAutoSavePaused_ = (state == 3);
                     ui.configSaveFailed_ = (state == 2);
-                    ui.hasUndoCfg_ = (state == 3);
+                    ui.history_.resize(state == 3 ? 1 : 0);
                     ui.hwStatus_ = (state == 1) ? HwPointerStatus::HardwareRemote
                                  : (state == 2) ? HwPointerStatus::SoftwareBlockedRainbow
                                  : (state == 3) ? HwPointerStatus::HardwareLocal
@@ -135,11 +320,15 @@ struct SettingsLayoutTest {
                         ui.currentCfg_.rainbowCursor = false;
                         ui.currentCfg_.ClearSavedProfile();
                     }
-                    ui.advancedMotionOpen_ = (state % 2 != 0);
+                    ui.currentCfg_.enableHotkeys = state != 5;
+                    ui.currentCfg_.toggleHotkey = state == 2 ? "Ctrl+Alt+Shift+Win+Backspace" : "Ctrl+Alt+M";
+                    ui.currentCfg_.settingsHotkey = state == 3 ? "Ctrl+Shift+Win+PageDown" : "Ctrl+Alt+S";
+                    ui.hotkeyConflict_[0] = state == 2;
+                    ui.hotkeyConflict_[1] = state == 3;
                     ui.currentUIAccess_ = state % 2 != 0;
                     ui.currentEnabled_ = state % 2 == 0;
                     ui.currentAutoStart_ = state % 2 != 0;
-                    for (int tab = 0; tab < 3; ++tab) {
+                    for (int tab = 0; tab < 5; ++tab) {
                         ui.activeTab_ = tab;
                         ui.RebuildLayout();
                         const int width = ui.S(740), height = ui.S(640);
@@ -149,7 +338,8 @@ struct SettingsLayoutTest {
                         // keep the plain x+12 text edge.
                         std::vector<std::pair<std::wstring, SettingsUI::TextBounds>> plainLabels;
                         const std::vector<std::wstring> iconTabLabels{
-                            fc::i18n::Tr(L"Appearance"), fc::i18n::Tr(L"Motion"), fc::i18n::Tr(L"Engine")};
+                            fc::i18n::Tr(L"Cursor"), fc::i18n::Tr(L"Trail"), fc::i18n::Tr(L"Animation"),
+                            fc::i18n::Tr(L"Rendering"), fc::i18n::Tr(L"System")};
                         const std::vector<std::wstring> plainRailLabels{
                             fc::i18n::Tr(L"Effects"), fc::i18n::Tr(L"Language"),
                             fc::i18n::Tr(L"Restore defaults"), fc::i18n::Tr(L"Open config file"),
@@ -177,10 +367,10 @@ struct SettingsLayoutTest {
                                 }
                             }
                             seen.emplace_back(bounds, std::wstring(label));
-                            if (std::find(plainRailLabels.begin(), plainRailLabels.end(), label) != plainRailLabels.end()) {
+                            if (bounds.x < ui.S(172) && std::find(plainRailLabels.begin(), plainRailLabels.end(), label) != plainRailLabels.end()) {
                                 plainLabels.emplace_back(std::wstring(label), bounds);
                             }
-                            if (std::find(iconTabLabels.begin(), iconTabLabels.end(), label) != iconTabLabels.end()) {
+                            if (bounds.x < ui.S(172) && std::find(iconTabLabels.begin(), iconTabLabels.end(), label) != iconTabLabels.end()) {
                                 ++checks;
                                 if (std::abs(bounds.x - ui.Sf(12.0f + 38.0f)) > 0.6f) {
                                     ++failures;
@@ -235,7 +425,7 @@ struct SettingsLayoutTest {
                     ++checks;
                     if (activeIndex == options.size()) {
                         ++failures;
-                        std::fwprintf(stderr, L"Missing selected language option: %hs, DPI %u, option %hs\n",
+                        std::fwprintf(stderr, L"Missing selected language option: %ls, DPI %u, option %hs\n",
                                       id.c_str(), dpi, selection.c_str());
                     }
                     const int width = ui.S(740), height = ui.S(640);
@@ -260,7 +450,7 @@ struct SettingsLayoutTest {
                         !compactPopup || !centerAligned || !onRightSide) {
                         locatedPopup = true; // keep the independent text checks running
                         ++failures;
-                        std::fwprintf(stderr, L"Popup outside client or invalid: %hs, DPI %u, option %hs, bounds [%ld,%ld,%ld,%ld], button [%ld,%ld,%ld,%ld], compact %d, centered %d, right %d, client %dx%d\n",
+                        std::fwprintf(stderr, L"Popup outside client or invalid: %ls, DPI %u, option %hs, bounds [%ld,%ld,%ld,%ld], button [%ld,%ld,%ld,%ld], compact %d, centered %d, right %d, client %dx%d\n",
                                       id.c_str(), dpi, selection.c_str(), popup.left, popup.top, popup.right, popup.bottom,
                                       anchor.left, anchor.top, anchor.right, anchor.bottom, compactPopup, centerAligned,
                                       onRightSide, width, height);
@@ -281,7 +471,7 @@ struct SettingsLayoutTest {
                         if (!Positive(row) || !Inside(row, popup) || !Inside(row, width, height) ||
                             !foundAnchor) {
                             ++failures;
-                            std::fwprintf(stderr, L"Invalid popup row: %hs, DPI %u, option %hs, index %zu, row [%ld,%ld,%ld,%ld], popup [%ld,%ld,%ld,%ld], button [%ld,%ld,%ld,%ld]\n",
+                            std::fwprintf(stderr, L"Invalid popup row: %ls, DPI %u, option %hs, index %zu, row [%ld,%ld,%ld,%ld], popup [%ld,%ld,%ld,%ld], button [%ld,%ld,%ld,%ld]\n",
                                           id.c_str(), dpi, selection.c_str(), i, row.left, row.top, row.right, row.bottom,
                                           popup.left, popup.top, popup.right, popup.bottom,
                                           anchor.left, anchor.top, anchor.right, anchor.bottom);
@@ -290,7 +480,7 @@ struct SettingsLayoutTest {
                             ++checks;
                             if (Overlap(row, previous)) {
                                 ++failures;
-                                std::fwprintf(stderr, L"Overlapping popup rows: %hs, DPI %u, option %hs, index %zu, [%ld,%ld,%ld,%ld] and [%ld,%ld,%ld,%ld]\n",
+                                std::fwprintf(stderr, L"Overlapping popup rows: %ls, DPI %u, option %hs, index %zu, [%ld,%ld,%ld,%ld] and [%ld,%ld,%ld,%ld]\n",
                                               id.c_str(), dpi, selection.c_str(), i, row.left, row.top, row.right, row.bottom,
                                               previous.left, previous.top, previous.right, previous.bottom);
                             }
@@ -306,14 +496,14 @@ struct SettingsLayoutTest {
                     ++checks;
                     if (baseRows.empty() && !options.empty()) {
                         ++failures;
-                        std::fwprintf(stderr, L"No visible popup rows: %hs, DPI %u, option %hs\n",
+                        std::fwprintf(stderr, L"No visible popup rows: %ls, DPI %u, option %hs\n",
                                       id.c_str(), dpi, selection.c_str());
                     }
                     ++checks;
                     if (activeIndex < options.size() &&
                         std::none_of(visible.begin(), visible.end(), [&](const VisibleRow& r) { return r.index == activeIndex; })) {
                         ++failures;
-                        std::fwprintf(stderr, L"Selected row not painted at rest: %hs, DPI %u, option %hs, index %zu, scroll %d\n",
+                        std::fwprintf(stderr, L"Selected row not painted at rest: %ls, DPI %u, option %hs, index %zu, scroll %d\n",
                                       id.c_str(), dpi, selection.c_str(), activeIndex, ui.languagePopupScroll_);
                     }
                     const std::wstring header = i18n::Tr(L"Choose interface language");
@@ -333,7 +523,7 @@ struct SettingsLayoutTest {
                             ++checks;
                             if (!rowRects.empty() && Overlap(row.rect, rowRects.back())) {
                                 ++failures;
-                                std::fwprintf(stderr, L"Overlapping visible rows after scroll: %hs, DPI %u, option %hs, index %zu, scroll %d\n",
+                                std::fwprintf(stderr, L"Overlapping visible rows after scroll: %ls, DPI %u, option %hs, index %zu, scroll %d\n",
                                               id.c_str(), dpi, selection.c_str(), row.index, scroll);
                             }
                             rowRects.push_back(row.rect);
@@ -346,13 +536,13 @@ struct SettingsLayoutTest {
                             visibleCount == static_cast<std::ptrdiff_t>(options.size());
                         if (fullList && rowRects.size() != options.size()) {
                             ++failures;
-                            std::fwprintf(stderr, L"Scrolling popup shows only %zu/%zu rows at top: %hs, DPI %u, option %hs\n",
+                            std::fwprintf(stderr, L"Scrolling popup shows only %zu/%zu rows at top: %ls, DPI %u, option %hs\n",
                                           rowRects.size(), options.size(), id.c_str(), dpi, selection.c_str());
                         }
                         ++checks;
                         if (rowRects.size() != visible.size()) {
                             ++failures;
-                            std::fwprintf(stderr, L"Visible row count differs from audit: %hs, DPI %u, option %hs, expected %zu, got %zu, scroll %d\n",
+                            std::fwprintf(stderr, L"Visible row count differs from audit: %ls, DPI %u, option %hs, expected %zu, got %zu, scroll %d\n",
                                           id.c_str(), dpi, selection.c_str(), visible.size(), rowRects.size(), scroll);
                         }
                         ui.PaintCanvas(dc, width, height, [&](std::wstring_view label,
@@ -362,7 +552,7 @@ struct SettingsLayoutTest {
                                 bounds.x + bounds.width > width + 1 ||
                                 bounds.y + bounds.height > height + 1) {
                                 ++failures;
-                                std::fwprintf(stderr, L"Language popup text does not fit: %hs, DPI %u, option %hs: %.*ls\n",
+                                std::fwprintf(stderr, L"Language popup text does not fit: %ls, DPI %u, option %hs: %.*ls\n",
                                               id.c_str(), dpi, selection.c_str(), static_cast<int>(label.size()), label.data());
                             }
                             if (label == header) {
@@ -375,7 +565,7 @@ struct SettingsLayoutTest {
                                     bounds.x + bounds.width > static_cast<float>(popup.right) + tolerance ||
                                     bounds.y + bounds.height > static_cast<float>(popup.bottom) + tolerance) {
                                     ++failures;
-                                    std::fwprintf(stderr, L"Popup header outside popup: %hs, DPI %u, option %hs\n",
+                                    std::fwprintf(stderr, L"Popup header outside popup: %ls, DPI %u, option %hs\n",
                                                   id.c_str(), dpi, selection.c_str());
                                 }
                                 return;
@@ -396,7 +586,7 @@ struct SettingsLayoutTest {
                                     RECT painted{};
                                     if (!IntersectRect(&painted, &measured, &rect)) {
                                         ++failures;
-                                        std::fwprintf(stderr, L"Popup text painted outside its row: %hs, DPI %u, option %hs, scroll %d: %.*ls\n",
+                                        std::fwprintf(stderr, L"Popup text painted outside its row: %ls, DPI %u, option %hs, scroll %d: %.*ls\n",
                                                       id.c_str(), dpi, selection.c_str(), scroll,
                                                       static_cast<int>(label.size()), label.data());
                                     }
@@ -417,14 +607,14 @@ struct SettingsLayoutTest {
                         ++checks;
                         if ((requireHeader && !sawHeader) || (popupTextCount == 0 && !rowRects.empty())) {
                             ++failures;
-                            std::fwprintf(stderr, L"Popup text audit saw no header/option text: %hs, DPI %u, option %hs, header %d, popup texts %zu, scroll %d\n",
+                            std::fwprintf(stderr, L"Popup text audit saw no header/option text: %ls, DPI %u, option %hs, header %d, popup texts %zu, scroll %d\n",
                                           id.c_str(), dpi, selection.c_str(), sawHeader, popupTextCount, scroll);
                         }
                         for (const VisibleRow& row : visible) {
                             ++checks;
                             if (!Empty(row.rect) && !row.seen) {
                                 ++failures;
-                                std::fwprintf(stderr, L"Visible option missing from paint audit: %hs, DPI %u, option %hs, index %zu, label %ls, scroll %d\n",
+                                std::fwprintf(stderr, L"Visible option missing from paint audit: %ls, DPI %u, option %hs, index %zu, label %ls, scroll %d\n",
                                               id.c_str(), dpi, selection.c_str(), row.index, row.label.c_str(), scroll);
                             }
                         }
@@ -445,7 +635,7 @@ struct SettingsLayoutTest {
                             if (before[i].left != after.left || before[i].top != after.top ||
                                 before[i].right != after.right || before[i].bottom != after.bottom) {
                                 ++failures;
-                                std::fwprintf(stderr, L"ItemRect changed with paint scroll: %hs, DPI %u, option %hs, index %zu\n",
+                                std::fwprintf(stderr, L"ItemRect changed with paint scroll: %ls, DPI %u, option %hs, index %zu\n",
                                               id.c_str(), dpi, selection.c_str(), i);
                             }
                         }
@@ -612,7 +802,7 @@ struct SettingsLayoutTest {
         ++checks;
         if (!ui.languagePopupOpen_ || ui.currentCfg_.language != "fr" || ui.hwnd_ != nullptr) {
             ++failures;
-            std::fwprintf(stderr, L"Focus helper changed popup/config/window state: DPI %u, open %d, language %s\n",
+            std::fwprintf(stderr, L"Focus helper changed popup/config/window state: DPI %u, open %d, language %hs\n",
                           ui.dpi_, ui.languagePopupOpen_, ui.currentCfg_.language.c_str());
         }
         ui.languagePopupOpen_ = false;

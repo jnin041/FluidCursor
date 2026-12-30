@@ -60,6 +60,8 @@ private:
     };
 
     struct ThemeCacheKey {
+        ThemePreset basePreset{};
+        InvertMode invertMode{};
         ThemePreset preset = ThemePreset::Mist;
         TrailStyle trailStyle = TrailStyle::Comet;
         float arrowOpacity = -1.0f;
@@ -71,8 +73,8 @@ private:
         std::string customTrailHex;
 
         bool Matches(const AppConfig& cfg) const {
-            return preset == cfg.preset &&
-                   trailStyle == cfg.trailStyle &&
+            return preset == cfg.preset && basePreset == cfg.basePreset &&
+                   invertMode == cfg.invertMode && trailStyle == cfg.trailStyle &&
                    arrowOpacity == cfg.arrowOpacity &&
                    glowStrength == cfg.glowStrength &&
                    glowWidth == cfg.glowWidth &&
