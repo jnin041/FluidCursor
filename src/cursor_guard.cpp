@@ -494,6 +494,12 @@ CursorShape MatchKnownNormalCursor(const PanFeatures& f) {
     };
     if (f.aspect >= 45 && f.aspect <= 75)
         for (auto key : rightArrow) if (f.normalKey == key) return CursorShape::RightArrow;
+    // WPS Office object/table move handle cursor (arrow + 4-way cross badge)
+    static constexpr uint64_t wpsMoveAll[] = {
+        0x43db410e59eca9a0ULL,
+    };
+    if (f.aspect >= 65 && f.aspect <= 78)
+        for (auto key : wpsMoveAll) if (f.normalKey == key) return CursorShape::MoveAll;
     return CursorShape::Count;
 }
 
@@ -625,7 +631,9 @@ CursorShape MatchPanCursor(HCURSOR cursor) {
         // Right-pointing line-selection margin arrows (Word / WPS / RichEdit / Notepad / VS Code / Scintilla)
         { 0x068edcfffef8f0c0ULL, 0x068af4af868cb0e0ULL,  60, CursorShape::RightArrow, 12 },
         { 0x0edcfffffcf8e080ULL, 0x8efe8f838698e0c0ULL,  63, CursorShape::RightArrow, 14 },
-        { 0x1cdcf8fffcf8e080ULL, 0x18fc8f828498e080ULL,  65, CursorShape::RightArrow, 14 }
+        { 0x1cdcf8fffcf8e080ULL, 0x18fc8f828498e080ULL,  65, CursorShape::RightArrow, 14 },
+        // WPS Office object/table move handle cursor (arrow + 4-way cross badge)
+        { 0xc068f8787a7f1818ULL, 0xc078c8485a7f1818ULL,  71, CursorShape::MoveAll,     8 }
     };
 
     const bool hasHorzArrows = std::popcount(f.silhouette & 0x0000420000420000ULL) >= 3;
