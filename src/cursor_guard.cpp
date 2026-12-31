@@ -500,6 +500,17 @@ CursorShape MatchKnownNormalCursor(const PanFeatures& f) {
     };
     if (f.aspect >= 65 && f.aspect <= 78)
         for (auto key : wpsMoveAll) if (f.normalKey == key) return CursorShape::MoveAll;
+    // WeChat / Qt splitter resize cursors (double-bar vertical & horizontal splitters)
+    static constexpr uint64_t qtRowResize[] = {
+        0x90d7552ec09b0d35ULL,
+    };
+    if (f.aspect >= 75 && f.aspect <= 92)
+        for (auto key : qtRowResize) if (f.normalKey == key) return CursorShape::RowResize;
+    static constexpr uint64_t qtColResize[] = {
+        0x6c6da72c81f2994dULL,
+    };
+    if (f.aspect >= 110 && f.aspect <= 132)
+        for (auto key : qtColResize) if (f.normalKey == key) return CursorShape::ColResize;
     return CursorShape::Count;
 }
 
@@ -633,7 +644,9 @@ CursorShape MatchPanCursor(HCURSOR cursor) {
         { 0x0edcfffffcf8e080ULL, 0x8efe8f838698e0c0ULL,  63, CursorShape::RightArrow, 14 },
         { 0x1cdcf8fffcf8e080ULL, 0x18fc8f828498e080ULL,  65, CursorShape::RightArrow, 14 },
         // WPS Office object/table move handle cursor (arrow + 4-way cross badge)
-        { 0xc068f8787a7f1818ULL, 0xc078c8485a7f1818ULL,  71, CursorShape::MoveAll,     8 }
+        { 0xc068f8787a7f1818ULL, 0xc078c8485a7f1818ULL,  71, CursorShape::MoveAll,     8 },
+        // WeChat / Qt double-bar vertical splitter cursor
+        { 0x183c18ffff183c18ULL, 0x183c18ffff183c18ULL,  82, CursorShape::RowResize,   6 }
     };
 
     const bool hasHorzArrows = std::popcount(f.silhouette & 0x0000420000420000ULL) >= 3;
